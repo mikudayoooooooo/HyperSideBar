@@ -56,17 +56,15 @@ class BroadcastLaunchStrategy(
     }
 
     override fun launchShortcut(context: Context, shortcut: ShortcutAction) {
-        // 2026-11-12：快捷方式 root 代发改走 bindService（不再广播冷启模块 App）——
-        // 广播路径下模块 App 约 5s 就被 SmartPower 冻结，首次点击必静默失败。
-        // bind 失败才回退旧广播（兼容未更新模块/服务不可用）。
         val appCtx = context.applicationContext
         val token = relayToken()
-        Thread {
-            // OS2/OS3 的 launcher 自己有 Java startShortcut 桥：SHORTCUT_ID 先本地代发，
-            // 不经过模块 App/root（快，且不受 SmartPower 冻结影响）。失败才走 Binder 代发。
-            if (shortcut.kind == ShortcutKind.SHORTCUT_ID &&
-                !runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
-            ) {
+
+        // ① SHORTCUT_ID（2026-11-12）：OS2/3 的 launcher 自己有 Java startShortcut 桥——
+        // 本地代发最快，且不受模块 App 被 SmartPower 冻结影响。失败仍往下走代发链。
+        if (shortcut.kind == ShortcutKind.SHORTCUT_ID &&
+            !runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
+        ) {
+            Thread {
                 val local = ShortcutLauncher.launchShortcutId(
                     appCtx, shortcut, token, allowRootFallback = false,
                     launcherBridgeAbsent = false
@@ -82,32 +80,68 @@ class BroadcastLaunchStrategy(
                     return@Thread
                 }
                 HLog.w(TAG, "launcher local startShortcut failed, fallback relay: $local")
+                relayShortcutToModuleApp(appCtx, shortcut, token)
+            }.start()
+            return
+        }
+
+        // ② 其余类型先交给 :ui（2026-11-26，issue #17 第 2 条）——**与 OS4 同一条执行链**。
+        //
+        // 改前：除 SHORTCUT_ID 外一律 bind 模块 App 代发。模块 App 是普通 uid 的普通应用
+        // 进程，被 bind 起来时仍在后台；`Context.startActivity` 会被后台活动启动规则静默
+        // 丢弃（不抛异常），而 DefaultLaunchStrategy 恒 `return true` ⇒ 回执 ok=true、
+        // toast「已启动」、屏幕没反应（假成功）。三条升级到 root 的兜底全靠异常触发，
+        // 一条都不会命中。真机症状：Intent 快捷方式只在模块 App 前台时能起。
+        //
+        // 改后：由 :ui（uid 1000/system）走 DirectLaunchStrategy——先 validate，通过就
+        // startActivityAsUser 直启，不受后台启动限制；非导出/找不到的目标它自己 bind
+        // 模块 App 走 su（root 兜底仍然在，只是触发面收窄到真正需要它的目标）。
+        // :ui 失联（有序广播未被投递）时才由本进程直接 bind 模块 App 兜底。
+        sendToRelay(
+            context,
+            "shortcut id=${shortcut.id} kind=${shortcut.kind}",
+            onDead = {
+                HLog.w(TAG, "relay dead for shortcut, fallback to module app: id=${shortcut.id}")
+                Thread { relayShortcutToModuleApp(appCtx, shortcut, token) }.start()
             }
-            val outcome = ShortcutRelayBridge.launchBlocking(appCtx, shortcut, token)
-            if (outcome == null) {
-                HLog.w(TAG, "shortcut bind unavailable, fallback broadcast: id=${shortcut.id}")
-                sendToRelay(context, "shortcut id=${shortcut.id}") {
-                    putExtra(PrefKeys.FAN_EXTRA_SHORTCUT, shortcut.toJson().toString())
+        ) {
+            putExtra(PrefKeys.FAN_EXTRA_SHORTCUT, shortcut.toJson().toString())
+        }
+    }
+
+    /**
+     * 模块 App 代发（:ui 失联 / launcher 本地 startShortcut 失败时的兜底）。
+     * bind 保活（避免 SmartPower 5s 冻结把 su 冻死），bind 不可用才回退旧广播。
+     */
+    private fun relayShortcutToModuleApp(
+        appCtx: Context,
+        shortcut: ShortcutAction,
+        token: String?
+    ) {
+        val outcome = ShortcutRelayBridge.launchBlocking(appCtx, shortcut, token)
+        if (outcome == null) {
+            HLog.w(TAG, "shortcut bind unavailable, fallback broadcast: id=${shortcut.id}")
+            sendToRelay(appCtx, "shortcut id=${shortcut.id}") {
+                putExtra(PrefKeys.FAN_EXTRA_SHORTCUT, shortcut.toJson().toString())
+            }
+            return
+        }
+        onRelayResult?.invoke(true, "shortcut id=${shortcut.id}")
+        // timeout 只说明没等到回执，服务可能仍在跑；未明确失败不 toast，避免误报。
+        if (!outcome.handled) {
+            HLog.w(TAG, "shortcut relay no reply yet: ${outcome.reason}")
+            return
+        }
+        Handler(Looper.getMainLooper()).post {
+            runCatching {
+                val text = if (outcome.ok) {
+                    "已启动：${shortcut.label}"
+                } else {
+                    "无法启动：${shortcut.label}（${outcome.reason.take(80)}）"
                 }
-                return@Thread
-            }
-            onRelayResult?.invoke(true, "shortcut id=${shortcut.id}")
-            // timeout 只说明没等到回执，服务可能仍在跑；未明确失败不 toast，避免误报。
-            if (!outcome.handled) {
-                HLog.w(TAG, "shortcut relay no reply yet: ${outcome.reason}")
-                return@Thread
-            }
-            Handler(Looper.getMainLooper()).post {
-                runCatching {
-                    val text = if (outcome.ok) {
-                        "已启动：${shortcut.label}"
-                    } else {
-                        "无法启动：${shortcut.label}（${outcome.reason.take(80)}）"
-                    }
-                    Toast.makeText(appCtx, text, Toast.LENGTH_LONG).show()
-                }.onFailure { HLog.w(TAG, "shortcut toast failed: ${it.message}") }
-            }
-        }.start()
+                Toast.makeText(appCtx, text, Toast.LENGTH_LONG).show()
+            }.onFailure { HLog.w(TAG, "shortcut toast failed: ${it.message}") }
+        }
     }
 
     override fun openNativePanel(context: Context) {
@@ -115,14 +149,24 @@ class BroadcastLaunchStrategy(
         sendToRelay(context, "openPanel") { putExtra(PrefKeys.FAN_EXTRA_OPEN_PANEL, true) }
     }
 
-    private inline fun sendToRelay(
+    /**
+     * 有序广播转发给 :ui，并按回执判定执行端是否存活。
+     *
+     * @param onDead 广播未被投递（:ui 死/接收器未注册）时的兜底；null = 只提示
+     *               （快捷方式走自己的模块 App 兜底，别在这里 toast 误导用户）
+     *
+     * 非 inline（2026-11-26）：`onDead` 要在匿名接收器内部调用，`crossinline` 形参
+     * 没法在嵌套 lambda 里用，索性去掉 inline——调用点没变。
+     */
+    private fun sendToRelay(
         context: Context,
         what: String,
-        crossinline configure: Intent.() -> Unit
+        onDead: (() -> Unit)? = null,
+        configure: Intent.() -> Unit
     ) {
         if (shouldSimulateRelayDead()) {
             HLog.w(TAG, "relay blackholed (debug switch): $what")
-            handleRelayDead(context, what)
+            if (onDead != null) onDead() else handleRelayDead(context, what)
             return
         }
         val intent = Intent(launchAction).apply {
@@ -157,7 +201,7 @@ class BroadcastLaunchStrategy(
                         return
                     }
                     HLog.e(TAG, "relay DEAD: $what not delivered (result code untouched)")
-                    handleRelayDead(c, what)
+                    if (onDead != null) onDead() else handleRelayDead(c, what)
                 }
             },
             Handler(Looper.getMainLooper()),

@@ -201,10 +201,20 @@ class DirectLaunchStrategy(
                 }.onFailure { HLog.w(TAG, "service toast failed: ${it.message}") }
             }
         } else if (result is LaunchResult.Failure) {
-            // PRD §9.4：非编辑页场景启动失败 toast 兜底（编辑页测试启动自带原因展示）
+            // PRD §9.4：非编辑页场景启动失败 toast 兜底（编辑页测试启动自带原因展示）。
+            // 2026-11-26：OS2/3 的快捷方式也改由本进程执行后，这里是它唯一的失败回执，
+            // 因此带上 label 与原字样面保留在 label 为空时的分支——否则用户只看到
+            // "某处失败了"。成功保持静默（与 OS4 一致；也避免再造一次无证据的"已启动"，
+            // 那正是 issue #17 第 2 条里"提示运行成功但实际未成功"的来源）。
+            val detail = "${result.reason}: ${result.detail}"
+            val text = if (shortcut.label.isNotEmpty()) {
+                "无法启动：${shortcut.label}（${detail.take(60)}）"
+            } else {
+                "activity/Service无法正常启动"
+            }
             Handler(Looper.getMainLooper()).post {
                 runCatching {
-                    Toast.makeText(context, "activity/Service无法正常启动", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, text, Toast.LENGTH_LONG).show()
                 }.onFailure { HLog.w(TAG, "failure toast failed: ${it.message}") }
             }
         }

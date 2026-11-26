@@ -29,7 +29,16 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:label="@string/app_name">
+            android:label="@string/app_name"
+            android:windowSoftInputMode="adjustNothing">
+            <!-- adjustNothing（2026-11-26，issue #17）：本 ROM 的默认是 **adjust=pan**
+                 （真机 `dumpsys window` 实测 `sim={adjust=pan forwardNavigation}`）。
+                 pan 会把整窗内容整体上移，而 sheet 侧 miuix 又叠加了一次 imePadding
+                 ⇒ 输入法弹出时 sheet 与键盘之间出现空档（OS3 上露出 dim、看着像黑遮罩），
+                 且每次切换输入框 pan 量不同 ⇒ "第一次呼出键盘后再点第二/三栏又有一段空白"。
+                 定案=关掉平台 pan，IME 位移只由 Compose 的 insets 承担：
+                 sheet 由 miuix 的 imePadding 抬升，页面由 MainScreen 的 NavDisplay
+                 `.imePadding()` 让出键盘高度。 -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

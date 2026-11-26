@@ -81,10 +81,24 @@ private data class AppInfo(
 private enum class ExportFilter { ALL, EXPORTED, UNEXPORTED }
 
 /**
+ * sheet 内嵌模式的返回桥（2026-11-26 走查，用户反馈"返回层级有问题"）。
+ *
+ * 本面板内部有两级：L1 应用列表 → L2 某应用的组件列表（`selectedPackage != null`）。
+ * 页模式下 L2 的返回由面板自己注册的 `OnBackPressedCallback` 吃掉；sheet 模式
+ * （`handleSystemBack = false`）不注册，系统返回就落到 sheet 的 `onDismissRequest`，
+ * 于是从 L2 一步跳回 sheet 入口页。由 sheet 通过本桥先问一句"内部还能退吗"。
+ */
+internal class PickerBackBar {
+    /** 返回：true=已消费（内部退了一层）；false=内部已在最外层，交给调用方决定 */
+    var onBack: (() -> Boolean)? = null
+}
+
+/**
  * 组件/页面选择器面板：页模式（编辑页「选择应用」）与添加 sheet 内共用同一实现。
  *
  * @param handleSystemBack 是否接管系统返回（页模式 true；sheet 内 false，交给 sheet）
  * @param bar 顶栏刷新桥（只有页模式传；sheet 内 null = 每次打开重新组合即重扫）
+ * @param backBar sheet 内嵌模式的内部返回桥（页模式不传：页模式自己有 back callback）
  */
 @Composable
 internal fun ActivityPickerPane(
@@ -92,6 +106,7 @@ internal fun ActivityPickerPane(
     modifier: Modifier = Modifier,
     handleSystemBack: Boolean = true,
     bar: RefreshBar? = null,
+    backBar: PickerBackBar? = null,
     /** sheet 内为 false：OverlayBottomSheet 自己处理嵌套滚动，再套 PullToRefresh 会抢手势 */
     enablePullToRefresh: Boolean = true
 ) {
@@ -140,6 +155,22 @@ internal fun ActivityPickerPane(
 
     var selectedPackage by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
+
+    // sheet 内嵌模式：把自己的 L2 栈通过桥交给 sheet，让"返回"先退一层再退步骤。
+    // 页模式不注册（handleSystemBack=true 时由下面的 OnBackPressedCallback 承担），
+    // 否则两者会抢同一个返回事件。
+    DisposableEffect(backBar, handleSystemBack) {
+        if (!handleSystemBack) {
+            backBar?.onBack = {
+                val atL2 = selectedPackage != null
+                if (atL2) selectedPackage = null
+                atL2
+            }
+        }
+        onDispose {
+            if (!handleSystemBack) backBar?.onBack = null
+        }
+    }
 
     val activity = LocalContext.current as? ComponentActivity
 

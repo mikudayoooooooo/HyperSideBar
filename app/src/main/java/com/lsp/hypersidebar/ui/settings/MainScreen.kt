@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -273,7 +274,15 @@ internal fun MainScreen(
                 backStack = activeStack,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(padding),
+                    .padding(padding)
+                    // IME 占位（2026-11-26）：窗口走 adjustNothing（见 AndroidManifest 的
+                    // MainActivity 注释），键盘不再由系统 pan，改由这里让出高度——页面里的
+                    // LazyColumn 视口随之变矮，Compose 自己把聚焦的输入框滚进可视区。
+                    // 放在 NavDisplay 层而不是各页：一次覆盖全部含输入框的页面
+                    // （快捷方式编辑/组编辑/选择器搜索/日志搜索），漏一页就会让输入框
+                    // 被键盘盖住。sheet 不在这里——它 renderInRootScaffold，由 miuix 的
+                    // imePadding 负责抬升。
+                    .imePadding(),
                 effects = NavDisplayEffects(
                     cornerClipRadius = rememberNavSystemCornerRadius(),
                     backdropColor = MiuixTheme.colorScheme.surface

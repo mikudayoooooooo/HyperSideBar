@@ -2,7 +2,6 @@ package com.lsp.hypersidebar.ui.settings
 
 import android.content.SharedPreferences
 import android.widget.Toast
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -27,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.border
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,9 +36,9 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -597,8 +597,23 @@ private fun AddShortcutSheet(
     prefs: SharedPreferences,
     onSaved: (ShortcutAction) -> Unit
 ) {
-    // 内容区高度对齐 LayoutBottomSheet：屏高 3/4 − 标题栏（sheet 整体约 3/4 屏）
-    val contentMaxHeight = (LocalConfiguration.current.screenHeightDp * 3 / 4 - 56).dp
+    // 内容区高度对齐 LayoutBottomSheet：**窗口高** 3/4 − 标题栏（sheet 整体约 3/4 屏）。
+    // 用窗口高而不是 LocalConfiguration.screenHeightDp：后者是屏幕高、分屏/小窗下偏大。
+    // IME 位移只由 miuix 的 imePadding 承担（本窗口走 adjustNothing，系统不再 pan——
+    // 见 AndroidManifest 的 MainActivity 注释；pan + imePadding 叠在一起就是
+    // "sheet 与键盘之间空一段"的来源）。键盘弹出时本定高会被 miuix 的
+    // heightIn(max = 当前容器高 − 状态栏) 收窄：sheet 保持形状整体上移、底部贴键盘，
+    // 表单交给内部 LazyColumn 滚动。
+    val contentMaxHeight =
+        (LocalWindowInfo.current.containerDpSize.height * 3f / 4f) - 56.dp
+    // 选择器内部 L2（某应用的组件列表）的返回通道（2026-11-26）：sheet 拿不到面板内部栈，
+    // 不给这条桥，从 L2 按返回会直接跳回入口页。
+    val pickerBackBar = remember { PickerBackBar() }
+    val handleBack: () -> Unit = {
+        if (pickerBackBar.onBack?.invoke() != true) {
+            if (step == 0) onDismiss() else onStepChange(0)
+        }
+    }
     OverlayBottomSheet(
         show = show,
         title = stringResource(R.string.shortcut_add_title),
@@ -612,7 +627,7 @@ private fun AddShortcutSheet(
                     )
                 }
             } else {
-                IconButton(onClick = { onStepChange(0) }) {
+                IconButton(onClick = handleBack) {
                     Icon(
                         imageVector = MiuixIcons.Back,
                         contentDescription = stringResource(R.string.back),
@@ -633,23 +648,29 @@ private fun AddShortcutSheet(
                 }
             }
         },
-        // 第 1 步（选择器）里系统返回 / 点外部 → 回到入口列表，而不是直接关掉 sheet
-        onDismissRequest = { if (step == 0) onDismiss() else onStepChange(0) },
+        // 第 1 步（选择器）里系统返回 / 点外部 → 先退选择器内部一层（L2→L1），
+        // 再回到入口列表；第 0 步才真正关 sheet
+        onDismissRequest = handleBack,
         content = {
             // 入口步骤贴合内容高度；进入选择器/草稿后固定 3/4 屏（一次流程只变一次高）。
-            // animateContentSize 把这次变高做成动画：miuix 的 sheet 只有显隐位移动画，
-            // 内容高度变化是逐帧重新测量而来，不加它就会"啪"地跳到新高度。
+            //
+            // **整个尺寸动画链路已移除**（2026-11-26，真机逐帧实测定案）。
+            //
+            // 历史上这里挂着 animateContentSize(tween 260) 做"入口 → 草稿"那次变高。
+            // 但它和 IME 是天敌：键盘弹出/收起时 miuix 的 imePadding 逐帧跟着键盘走，
+            // 本内容的可用高度也随之逐帧变化，animateContentSize 追不上这份逐帧增长：
+            // ① 常驻 tween ⇒ 键盘停下后再补 260ms，sheet 先沉到比终态低 ~310px 再弹回
+            //    （marble/OS4.0.6 逐帧量顶边：138 → 864 → 554）；
+            // ② 常驻 snap() ⇒ 仍有约 20px 反向 + 一跳（208 → 188 → 220）；
+            // ③ 只在切步骤时挂载 ⇒ 挂上时尺寸已经变完，动画不会发生（等于没有）。
+            // 摘掉后两个方向都严格单调：
+            //   开 556→544→508→456→394→326→254→182→140
+            //   收 140→174→218→258→294→…→556（先跟键盘、后随可用高度收窄，无回弹）
+            // 代价：入口 → 草稿那次变高现在是直接跳变（一次操作只发生一次）。
+            // 若以后要补回那次动画，必须走"显式高度动画"（Animatable 从入口实测高
+            // 补间到 3/4 屏高），**不要**再把 animateContentSize 挂回这条链路。
             val sheetHeight = if (step == 0) Modifier else Modifier.height(contentMaxHeight)
-            Column(
-                Modifier
-                    .animateContentSize(
-                        animationSpec = tween(
-                            durationMillis = 260,
-                            easing = FastOutSlowInEasing
-                        )
-                    )
-                    .then(sheetHeight)
-            ) {
+            Column(sheetHeight) {
                 if (step == 0) {
                     // 入口行：与 ShortcutAddPage 的观感一致（标题 + 说明 + 箭头）
                     Card(
@@ -700,6 +721,7 @@ private fun AddShortcutSheet(
                                     onPickComponent(SplitResult(pkg, act), itemLabel)
                                 },
                                 handleSystemBack = false,
+                                backBar = pickerBackBar,
                                 enablePullToRefresh = false
                             )
                             else -> QsTilePickerPane(

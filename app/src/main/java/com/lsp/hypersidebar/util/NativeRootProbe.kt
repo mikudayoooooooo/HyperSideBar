@@ -323,6 +323,20 @@ object NativeRootProbe {
             ?: Regex("""\s(\d+)-\d+\s""").find(line)?.groupValues?.get(1)
 
     /** su 执行一条命令取 stdout；失败或超时返回 null（不抛、不阻塞导出） */
+    /**
+     * 通用 logcat 取证（2026-11-26，issue #18）。
+     *
+     * 为什么需要：广播被 AMS 丢弃/延后时，证据**只在 logcat 的 AMS 行里**
+     *（`Permission Denial … is not exported from uid N`、`Background execution not allowed`）。
+     * 让用户敲 adb 是最容易失败的交付环节（#18 两例都做不到），而模块 App 本来就有 su ⇒
+     * 走同一条 root 通道顺手抓回来，导出即成型。
+     *
+     * @param regex 交给 `grep -iE` 的正则（不要含单引号）
+     * @param tail 最多取末尾多少行
+     */
+    fun grepLogcat(regex: String, tail: Int = 20): String? =
+        runRoot("logcat -d -v time | grep -iE '$regex' | tail -n $tail")
+
     private fun runRoot(cmd: String, timeoutS: Long = 6): String? = runCatching {
         val p = ProcessBuilder("su", "-c", cmd).start()
         val out = p.inputStream.bufferedReader().use { it.readText() }

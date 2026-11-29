@@ -701,11 +701,65 @@ object SystemUiInputSpy {
         val landscape: Boolean,
         val zone: Int,
         val sysPilfered: Boolean,
+        /** 入队时刻（uptime；H2 判据：入队→真正 sendBroadcast 的等待） */
+        val at: Long = android.os.SystemClock.uptimeMillis(),
     )
     private val pendingStreams = java.util.ArrayDeque<PendingStream>()
     /** 本流入队/丢弃计数（verbose 诊断）。 */
     private var streamSent = 0
     private var streamDropped = 0
+
+    // ===== 触发链取证计数器（2026-11-26，issue #18）=====
+    // 全部只增不减的 long；导出时经有序广播探针（PROBE_ACTION_SYSTEMUI）一次性汇总。
+    // 缺这一层时，"spy 说 sent=81、:ui 一条没收到"只能猜是 uid 还是排队——#18 的原状。
+    private var cEnqueued = 0L
+    private var cBroadcast = 0L      // 真正调了 sendBroadcast 的次数
+    private var cSendFail = 0L       // sendBroadcast 抛异常
+    private var cDrainNull = 0L      // ctx/prefs 为空而跳过（原本完全静默）
+    private var cMovesDropped = 0L   // 积压超限丢弃
+    /** 单流：入队→发送的最大等待（ms）与结局事件是否发出 */
+    private var streamSendWaitMax = 0L
+    private var streamUpSent = false
+
+    /**
+     * 两端 uid 事实（H1 的判据，**免 adb**）。
+     *
+     * `RECEIVER_NOT_EXPORTED` 的判定就是"发送方 uid == 接收方 uid"，而这条流的历史前提
+     *（2026-11-11）是 SystemUI 与 securitycenter:ui 同为 uid 1000 —— 那是 ROM 打包策略，
+     * 换机型/换 OS4 分支就可能不共享。这里由 SystemUI 自己算出来写进导出，用户不必敲命令。
+     */
+    @Volatile private var uidFact: String? = null
+
+    private fun uidFact(): String {
+        uidFact?.let { return it }
+        val s = runCatching {
+            val self = android.os.Process.myUid()
+            val tgt = appContext!!.packageManager
+                .getApplicationInfo(com.lsp.hypersidebar.prefs.HostPackages.UI_HOST, 0).uid
+            "selfUid=$self targetUid=$tgt sameUid=${if (self == tgt) 1 else 0}"
+        }.getOrElse { "selfUid=? targetUid=? sameUid=?(${it.javaClass.simpleName})" }
+        uidFact = s
+        return s
+    }
+
+    /** 探针应答载荷（见 [com.lsp.hypersidebar.prefs.PrefKeys.PROBE_EXTRA_STATUS]）。 */
+    fun statusLine(): String = buildString {
+        append("build=spy-").append(com.lsp.hypersidebar.BuildConfig.VERSION_CODE)
+        append(";spy=").append(if (monitorRef != null) "on" else "off")
+        append(";os4=").append(if (Os4Marker.romIsOs4()) 1 else 0)
+        append(";").append(uidFact())
+        append(";enq=").append(cEnqueued)
+        append(";bc=").append(cBroadcast)
+        append(";fail=").append(cSendFail)
+        append(";drainNull=").append(cDrainNull)
+        append(";moveDrop=").append(cMovesDropped)
+        append(";sendWaitMax=").append(streamSendWaitMax)
+        append(";lastSent=").append(streamSent)
+        append(";lastDropped=").append(streamDropped)
+        append(";lastUpSent=").append(if (streamUpSent) 1 else 0)
+        append(";tracks=")
+            .append(if (pilferReceiverOnMain) synchronized(tracks) { tracks.size } else tracks.size)
+    }
 
     // ===== 2a：底角判定搬进 SystemUI（与 InputMonitor 同进程）========================
     //
@@ -1772,6 +1826,8 @@ object SystemUiInputSpy {
             lastMoveFwdEventTime = ev.eventTime
             streamSent = 0
             streamDropped = 0
+            streamSendWaitMax = 0L
+            streamUpSent = false
             // 2a：同进程起一份判定；DOWN 就接管（对齐 OS2/3 的 DOWN 域接管语义）
             sysPilfered = false
             diagMoves = 0; diagFwdMoves = 0; diagHist = 0
@@ -1811,6 +1867,9 @@ object SystemUiInputSpy {
             HLog.i(TAG, "gesture end a=$a zone=${zoneName(zone)} dur=${ev.eventTime - ev.downTime}ms dt=${ev.downTime} " +
                 "moves=$diagMoves fwd=$diagFwdMoves hist=$diagHist " +
                 "pilfered=$sysPilfered sent=$streamSent dropped=$streamDropped judge=${sysJudgeEnabled()}" +
+                // 2026-11-26（issue #18）：qwait=入队→send 的最大等待（H2 的发送侧半边），
+                // up=结局事件是否已入队（0 ⇒ 这条流在 SystemUI 侧就没收尾）。
+                " qwait=${streamSendWaitMax}ms up=${if (streamUpSent) 1 else 0}" +
                 if (zone == com.lsp.hypersidebar.prefs.PrefKeys.SPY_ZONE_CORNER)
                     " claimed=${sysCorner.claimed} shown=${sysCorner.lastReject == "SHOWN"} ${sysCorner.diag()}"
                 else "")
@@ -1850,30 +1909,54 @@ object SystemUiInputSpy {
         val hSend = sendHandler ?: return
         val copy = MotionEvent.obtain(ev)
         val item = PendingStream(copy, w > h, zone, sysPilfered)
+        if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+            // 「结局事件有没有发出去」= 流有没有收尾。UP 丢了就只会在 tracks 里留残项，
+            // 表现成"扇形不消失/下一枪状态错乱"（issue #18 需要把这两件事分开）。
+            streamUpSent = true
+        }
         synchronized(pendingStreams) {
             if (ev.actionMasked == MotionEvent.ACTION_MOVE &&
                 pendingStreams.size >= MAX_PENDING_STREAMS
             ) {
                 copy.recycle()
                 streamDropped++
+                cMovesDropped++
                 return
             }
             pendingStreams.addLast(item)
             streamSent++
+            cEnqueued++
         }
         hSend.post { drainStreams() }
     }
 
     /** 发送线程：按入队顺序发广播（Intent 结构与原 sendStream 完全一致）。 */
+    @Volatile private var drainNullLogged = false
+
     private fun drainStreams() {
         val ctx = appContext
         val p = prefs
         while (true) {
             val item = synchronized(pendingStreams) { pendingStreams.pollFirst() } ?: break
             try {
-                if (ctx == null || p == null) continue
+                if (ctx == null || p == null) {
+                    // 2026-11-26（issue #18）：这条 continue 原本是**完全静默**的——`sent`
+                    // 照常累加、导出里表现为"spy 说发了 81 条，:ui 一条没收到"，与投递失败
+                    // 同形。打一条就够（多半整段流都会命中同一分支）。
+                    cDrainNull++
+                    if (!drainNullLogged) {
+                        drainNullLogged = true
+                        HLog.w(TAG, "stream forward skipped: ctx=$ctx prefs=${p != null}")
+                    }
+                    continue
+                }
                 val intent = android.content.Intent(com.lsp.hypersidebar.prefs.PrefKeys.SPY_STREAM_ACTION)
                     .setPackage(com.lsp.hypersidebar.prefs.HostPackages.UI_HOST)
+                    // 2026-11-26（issue #18）：一条手势 ~80 条广播，**必须在背影优先级之外**。
+                    // 后台优先级的这条队列会被其它广播压在后面 ⇒ 流可能在 UP 之后才到，
+                    // 而 :ui 的状态机在 UP 时已复位（等于整条流白跑，且日志上看不出原因：
+                    // 表现为"spy 说 sent=N，:ui 一条都没收到"）。前台优先级 = 立刻派发。
+                    .addFlags(android.content.Intent.FLAG_RECEIVER_FOREGROUND)
                     .putExtra(com.lsp.hypersidebar.prefs.PrefKeys.SPY_EXTRA_EVENT, item.ev)
                     .putExtra(com.lsp.hypersidebar.prefs.PrefKeys.SPY_EXTRA_LANDSCAPE, item.landscape)
                     .putExtra(com.lsp.hypersidebar.prefs.PrefKeys.SPY_EXTRA_ZONE, item.zone)
@@ -1882,8 +1965,16 @@ object SystemUiInputSpy {
                 com.lsp.hypersidebar.util.RelayToken.attach(
                     intent, com.lsp.hypersidebar.util.RelayToken.read(p)
                 )
+                // H2 的另一半证据：入队→真正 sendBroadcast 的等待。这个值大了说明卡在
+                // 本进程的发送队列（主线程/发送线程繁忙），与"系统把广播压后"要分开看。
+                val wait = android.os.SystemClock.uptimeMillis() - item.at
+                if (wait > streamSendWaitMax) streamSendWaitMax = wait
+                cBroadcast++
                 runCatching { ctx.sendBroadcast(intent) }
-                    .onFailure { HLog.w(TAG, "stream forward failed: ${it.message}") }
+                    .onFailure {
+                        cSendFail++
+                        HLog.w(TAG, "stream forward failed: ${it.message}")
+                    }
             } finally {
                 item.ev.recycle()
             }

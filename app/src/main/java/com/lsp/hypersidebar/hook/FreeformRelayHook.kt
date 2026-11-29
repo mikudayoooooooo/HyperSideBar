@@ -178,6 +178,13 @@ class FreeformRelayHook(
                             runCatching {
                                 val extras = android.os.Bundle()
                                 extras.putBoolean("os4", Os4Marker.sidebarPresent)
+                                // 触发链取证（2026-11-26，issue #18）：把 spy 转发流的接收侧
+                                // 事实（收了几条/被谁拒/延迟多大/门分解）随探针回带，
+                                // 自检报告据此直接判定，不必再让用户导出 logcat。
+                                extras.putString(
+                                    PrefKeys.PROBE_EXTRA_STATUS,
+                                    RelayGestureSink.statusLine()
+                                )
                                 setResultExtras(extras)
                             }
                         }

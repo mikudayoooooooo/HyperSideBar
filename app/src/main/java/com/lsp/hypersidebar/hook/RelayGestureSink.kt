@@ -95,8 +95,16 @@ object RelayGestureSink {
         runCatching {
             val recv = object : BroadcastReceiver() {
                 override fun onReceive(c: Context, intent: Intent) {
+                    cRxIntent++
                     val ev = intent.getParcelableExtra<MotionEvent>(PrefKeys.SPY_EXTRA_EVENT)
-                        ?: return
+                    if (ev == null) {
+                        // 2026-11-26（issue #18）：投递到了但负载空 ⇒ 与"没投递"原本同形（都静默）
+                        cNullPayload++
+                        HLog.w(TAG, "stream intent without event extra (sender=${intent.`package`})")
+                        return
+                    }
+                    if (!verifyStream(intent)) return
+                    cRxEvent++
                     try {
                         dispatch(c, intent, ev)
                     } finally {
@@ -107,10 +115,14 @@ object RelayGestureSink {
             ctx.registerReceiver(
                 recv,
                 IntentFilter(PrefKeys.SPY_STREAM_ACTION),
-                // 2026-11-11 架构收口：发送方 SystemUI 与接收方 :ui 同为 uid 1000，
-                // 用内核 uid 判定（NOT_EXPORTED）替代跨进程字符串令牌，每事件零成本。
-                // 若 ROM 的 AMS 不放行同 uid 跨进程，回退 EXPORTED 并记录（见计划 §4a）。
-                Context.RECEIVER_NOT_EXPORTED
+                // 2026-11-26（issue #18 回退）：NOT_EXPORTED 只在**收发双方同 uid** 时可达
+                //（2026-11-11 架构收口的前提：SystemUI 与 securitycenter:ui 都是 uid 1000）。
+                // 小米17PM / OS4.0.8.0.XPBCNXM 上两例用户都是"spy 说有 sent=81，:ui 一条都没收到
+                // 且零日志"——这种**整条流全静默**只有两种因：不同 uid 被 AMS 丢弃，或后台优先级
+                // 排队。这里回到 EXPORTED + RelayToken（令牌本来就随流下发，见 SystemUiInputSpy
+                // drainStreams 的 attach，只是没人校验）；鉴权边界仍成立：无有效令牌一律丢弃。
+                // 代价：任意 App 可把伪造流送到本接收器——令牌闸在最前面，MOVE 不会进入判定。
+                Context.RECEIVER_EXPORTED
             )
             streamReceiver = recv
             HLog.i(TAG, "spy stream sink registered (OS4 恒开，b2Enabled 门控)")
@@ -144,8 +156,99 @@ object RelayGestureSink {
         HLog.i(TAG, "releaseForReload: spy stream sink released")
     }
 
+    /**
+     * 转发流的令牌闸（2026-11-26，issue #18）。
+     *
+     * 为什么恢复令牌校验：接收器回到 EXPORTED（理由见 [register] 的注册处注释）后，
+     * "任意 App 都能发这个 action"重新成立，必须有一道与 uid 无关的闸。令牌本来就由
+     * `SystemUiInputSpy.drainStreams` 随每条流附上；[RelayToken.verifyFan] 的分档语义
+     *（令牌尚未下发=放行，下发后严格比对）正好覆盖"全新安装、宿主没重启"的窗口。
+     *
+     * 拒绝日志**每进程只打一条**：一条流 60+/s，逐条打会把真正有用的入口行淹掉；但
+     * `sender=` 是关键证据——出现 `sender=com.android.systemui` 就说明投递是通的、
+     * 只是令牌不同步，与"根本没投递"（连这条都没有）能一眼分开。
+     */
+    @Volatile private var tokenRejectLogged = false
+
+    /** owner 未接回（arm 前/热重载空窗）时的静默丢弃：也留一条，否则同样是"没投递"同形 */
+    @Volatile private var ownerNullLogged = false
+
+    private fun verifyStream(intent: Intent): Boolean {
+        val p = owner?.b2Prefs
+        if (p == null) {
+            if (!ownerNullLogged) {
+                ownerNullLogged = true
+                HLog.w(TAG, "stream dropped: sink owner not armed (TurboLayout.arm 未接回)")
+            }
+            return false
+        }
+        if (RelayToken.verifyFan(intent, RelayToken.read(p))) return true
+        cRejToken++
+        if (!tokenRejectLogged) {
+            tokenRejectLogged = true
+            HLog.w(
+                TAG,
+                "stream rejected: bad token (sender=${intent.`package`})" +
+                    "——投递是通的，问题在令牌同步；若这条不出现则等于没投递"
+            )
+        }
+        return false
+    }
+
+    // ===== 取证计数器（2026-11-26，issue #18）=====
+    // 纯 long 自增，热路径零分配；只在导出（有序广播探针）时汇总成一行字符串。
+    // 存在的理由：这条 hop 的失败分支原本全是静默 `return`，"没投递"与"投递了被拦"
+    // 在导出里同形——#18 只能靠反推 isOs4 才敢下结论。
+    private var cRxIntent = 0L   // 收到带本 action 的广播（含负载空/令牌拒）
+    private var cRxEvent = 0L    // 负载反序列化成功、进入 verifyStream
+    private var cRxDown = 0L     // 进入 dispatch 的 DOWN
+    private var cAccepted = 0L   // 过门、真正喂给条上状态机
+    private var cRejToken = 0L   // 令牌闸拒绝
+    private var cRejGate = 0L    // allowed=false（见 gateLine）
+    private var cNullPayload = 0L
+    private var cOwnerNull = 0L
+    private var cRxUp = 0L       // 收到结局事件（UP/CANCEL）
+
+    /** 当前/上一条流的延迟与几何（H2 判据：跨进程相减，eventTime 与 uptimeMillis 同源） */
+    private var lagFirst = 0L
+    private var lagMax = 0L
+    private var lastDt = 0L
+    private var lastZone = ""
+    private var lastLand = false
+    private var curAllowed = false
+
+    /**
+     * 探针应答载荷（`k=v;k=v`，见 [PrefKeys.PROBE_EXTRA_STATUS]）。
+     *
+     * `build` 用 [TurboLayout.buildTag]：缺项/旧值 ⇒ 该进程还在跑旧 dex（装完没重启），
+     * 一切判读都应作废重来——这是本套取证的地基。
+     */
+    fun statusLine(): String = buildString {
+        append("build=").append(owner?.buildTag() ?: "no-owner")
+        append(";sink=").append(if (registered) "on" else "off")
+        append(";exported=1")
+        append(";rxIntent=").append(cRxIntent)
+        append(";rxEvent=").append(cRxEvent)
+        append(";rxDown=").append(cRxDown)
+        append(";accepted=").append(cAccepted)
+        append(";rejToken=").append(cRejToken)
+        append(";rejGate=").append(cRejGate)
+        append(";nullPayload=").append(cNullPayload)
+        append(";ownerNull=").append(cOwnerNull)
+        append(";rxUp=").append(cRxUp)
+        append(";lastDt=").append(lastDt)
+        append(";lastZone=").append(lastZone)
+        append(";land=").append(if (lastLand) 1 else 0)
+        append(";lagFirst=").append(lagFirst)
+        append(";lagMax=").append(lagMax)
+        append(";gate=").append(owner?.gateLine() ?: "no-owner")
+    }
+
     private fun dispatch(c: Context, intent: Intent, ev: MotionEvent) {
-        val o = owner ?: return
+        val o = owner ?: run {
+            cOwnerNull++
+            return
+        }
         val zone = intent.getIntExtra(PrefKeys.SPY_EXTRA_ZONE, PrefKeys.SPY_ZONE_STRIP)
         // 逐区放行（2026-10-31）：
         //  · OS4（b2Enabled）条上/角区恒开；
@@ -153,9 +256,45 @@ object RelayGestureSink {
         //    的侧边条几何，不能因为开了兜底就在 OS2/3 一并放开（用户拍板：只兜底底角）。
         val cornerStream = zone == PrefKeys.SPY_ZONE_CORNER
         val allowed = if (cornerStream) o.b2Enabled() || o.cornerFallbackOwned() else o.b2Enabled()
-        if (!allowed) return
         val landscape = intent.getBooleanExtra(PrefKeys.SPY_EXTRA_LANDSCAPE, false)
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+        val a = ev.actionMasked
+        // H2：投递延迟。MotionEvent.eventTime 与 SystemClock.uptimeMillis 同源（都走
+        // CLOCK_MONOTONIC 时基），跨进程相减合法 ⇒ lagMax 接近 dur 就说明整条流被压后了。
+        val lag = (android.os.SystemClock.uptimeMillis() - ev.eventTime).coerceAtLeast(0L)
+        if (a == MotionEvent.ACTION_DOWN) {
+            curAllowed = allowed
+            lagFirst = lag
+            lagMax = lag
+            lastDt = ev.downTime
+            lastZone = if (cornerStream) "corner" else "strip"
+            lastLand = landscape
+            cRxDown++
+            if (allowed) cAccepted++ else cRejGate++
+            // 每条流一条默认级入口行（原先是 vlog，被"详细日志"开关挡住 ⇒ #18 的导出里
+            // 三次手势一行都没有）。四项门分解同屏，`allowed=false` 可直接定位到哪一项。
+            HLog.i(
+                TAG,
+                "stream DOWN zone=$lastZone land=$landscape allowed=$allowed " +
+                    "${o.gateLine()} lag=${lag}ms build=${o.buildTag()}"
+            )
+        } else {
+            if (lag > lagMax) lagMax = lag
+        }
+        if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+            cRxUp++
+            // 结局行独立于状态机：即使被门拦（不喂状态机）也要留下"流确实到了、
+            // 只是没进去"的证据——这正是 #18 缺的那一条。
+            HLog.i(
+                TAG,
+                "stream end a=$a dt=${ev.downTime} dur=${ev.eventTime - ev.downTime}ms " +
+                    "allowed=$curAllowed lagFirst=${lagFirst}ms lagMax=${lagMax}ms"
+            )
+        }
+        if (!allowed) {
+            streamDownTime = 0L
+            return
+        }
+        if (a == MotionEvent.ACTION_DOWN) {
             streamDownTime = ev.downTime
             streamDeviceId = ev.deviceId
             streamSource = ev.source

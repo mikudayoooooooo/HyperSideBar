@@ -63,6 +63,17 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
     @Volatile private var clickCtx: Context? = null
 
     /**
+     * 触发链取证探针接收器（2026-11-26，issue #18）：只应答、不执行动作，回带 spy 的
+     * 跨进程事实（两端 uid / 转发计数 / 队列等待 / 结局事件是否发出）。
+     *
+     * 为什么要它：OS4 竖屏唯一的驱动源是 SystemUI 的 spy，而"它到底发没发出去、发得对不对"
+     * 以前只能让用户敲 adb logcat——#18 两例用户都无法提供。自检报告直接问出来最省事。
+     * 与 [clickReceiver] 同款生命周期（宿主 AMS 持有 ⇒ 必须进 [releaseForReload]）。
+     */
+    @Volatile private var probeReceiver: BroadcastReceiver? = null
+    @Volatile private var probeCtx: Context? = null
+
+    /**
      * 点击后的投递诊断 Handler：原先在 [scheduleClick] 里每次 new 一个，那个延迟 800ms 的
      * Runnable 是旧代闭包且**没人能撤**。收敛成一个字段，热重载时可以整体 `removeCallbacksAndMessages`。
      */
@@ -256,6 +267,36 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
             com.lsp.hypersidebar.anchor.AnchorResolver.completeWithContext(ctx)
             HLog.i(TAG, "anchor after arm($via): ${com.lsp.hypersidebar.anchor.AnchorResolver.stateLine()}")
         }.onFailure { HLog.w(TAG, "anchor complete failed: ${it.message}") }
+        // 触发链取证探针（2026-11-26，issue #18）：只应答，不执行任何动作。
+        // 载荷=PrefKeys.PROBE_EXTRA_STATUS（k=v;k=v，见 SelfCheck 的"触发链取证"段）。
+        // 不加令牌闸：内容只有计数与 uid（排障事实，无凭据价值），且首装窗口本就没有令牌；
+        // 与 :ui 的 PROBE_EXTRA 同款取舍。
+        if (probeReceiver == null) {
+            probeCtx = ctx
+            runCatching {
+                val recv = object : BroadcastReceiver() {
+                    override fun onReceive(c: Context, intent: Intent) {
+                        if (!isOrderedBroadcast) return
+                        resultCode = PrefKeys.PROBE_CODE_OK
+                        runCatching {
+                            setResultExtras(android.os.Bundle().apply {
+                                putString(PrefKeys.PROBE_EXTRA_STATUS, SystemUiInputSpy.statusLine())
+                            })
+                        }
+                    }
+                }
+                ctx.registerReceiver(
+                    recv,
+                    IntentFilter(PrefKeys.PROBE_ACTION_SYSTEMUI),
+                    Context.RECEIVER_EXPORTED
+                )
+                probeReceiver = recv
+                HLog.i(TAG, "systemui probe receiver registered (via $via)")
+            }.onFailure {
+                HLog.w(TAG, "systemui probe receiver register failed: ${it.message}")
+                probeCtx = null
+            }
+        }
         // 日志回传接收器（09-27 修复观测盲区）：此前只有 launcher/:ui 注册了
         // LogDumpBridge，**SystemUI 进程的日志永远收不到** —— 自检报告里磁贴通道
         // 等于全盲（27 日报告：[ui] 段是 securitycenter:ui，SystemUiHook 的日志
@@ -305,6 +346,15 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
         }.onFailure { HLog.w(TAG, "click receiver unregister failed: ${it.message}") }
         clickReceiver = null
         clickCtx = null
+        // 触发链取证探针（同款：AMS 持有 → 不注销则旧代 classloader 回收不了；
+        // 新代再注册会出现两份应答，resultExtras 谁后到谁赢 = 读数不确定）
+        runCatching {
+            val r = probeReceiver
+            val c = probeCtx
+            if (r != null && c != null) c.unregisterReceiver(r)
+        }.onFailure { HLog.w(TAG, "probe receiver unregister failed: ${it.message}") }
+        probeReceiver = null
+        probeCtx = null
         runCatching { clickHandler.removeCallbacksAndMessages(null) }
             .onFailure { HLog.w(TAG, "click handler cleanup failed: ${it.message}") }
         runCatching { SystemUiInputSpy.releaseForReload() }

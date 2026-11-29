@@ -288,8 +288,20 @@ object PrefKeys {
     // 熔断/降级状态经 prefs 回写设置页的旧通路是死路——改为接收器应答时直读进程内状态。
     /** 触发端（com.miui.home）探针 action：EdgeGestureHook 经 Application.attach 注册的接收器应答 */
     const val PROBE_ACTION_HOME = "com.lsp.hypersidebar.action.PROBE_HOME"
+    /** SystemUI 探针 action（2026-11-26，issue #18）：SystemUiHook 的接收器应答，
+     *  回带 spy 的跨进程事实（两端 uid / 转发计数 / 队列等待）——这条流"发没发出去、
+     *  发得对不对"第一次可以被自检直接问出来，不必让用户敲 adb。 */
+    const val PROBE_ACTION_SYSTEMUI = "com.lsp.hypersidebar.action.PROBE_SYSTEMUI"
     /** 探针标记 extra：:ui 侧 FreeformRelayHook 收到后短路在一切动作分支之前（只应答不执行） */
     const val PROBE_EXTRA = "probe"
+
+    /**
+     * 探针 resultExtras 里的状态载荷键（2026-11-26，issue #18 免 adb 取证）。
+     *
+     * 格式：`k=v;k=v`（无嵌套、无引号、值内不含分号/等号）。约定各进程只填自己知道的项，
+     * 读端按需取，缺项即"该进程没跑这版代码"——这本身就是排障信息（陈旧 dex 判据）。
+     */
+    const val PROBE_EXTRA_STATUS = "status"
 
     /** 探针 resultCode：无应答（进程死/接收器未注册/宿主 hook 未初始化） */
     const val PROBE_CODE_DEAD = 0

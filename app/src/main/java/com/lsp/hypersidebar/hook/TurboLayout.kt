@@ -269,6 +269,17 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
     internal fun b2Enabled(): Boolean =
         isOs4Sidebar && moduleEnabled() && !breaker.open && !DataDeadState.dead
 
+    /** 本进程代码标记（导出判读用；见 [BUILD_TAG] 注释）。 */
+    internal fun buildTag(): String = BUILD_TAG
+
+    /**
+     * 门分解（2026-11-26，issue #18）：[b2Enabled] 是四个条件的"与"，聚合值 `false` 指不出
+     * 是哪一项 ⇒ 导出里只能再问一轮。流 DOWN 时求值一次，四项一次打全。
+     */
+    internal fun gateLine(): String =
+        "isOs4=${if (isOs4Sidebar) 1 else 0} mod=${if (moduleEnabled()) 1 else 0} " +
+            "brk=${if (breaker.open) 1 else 0} dead=${if (DataDeadState.dead) 1 else 0}"
+
     /**
      * 底角兜底门（2026-10-31）：非 OS4 + 模块可用 + 用户显式开启 + 小白条不在用 ⇒
      * :ui 接受 spy 转发的角区流。与 `SystemUiInputSpy.cornerFallbackActive()` 同判据——
@@ -610,8 +621,11 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
      * 覆盖差距的流根本收不到 seq=0，走的仍是 [AUTH_FALLBACK_GRACE_MS]=200ms。
      */
     private val AUTH_HANDSHAKE_GRACE_MS = 400L
-    /** 本文件代码版本标记：只用来回答"现在跑的 :ui 是哪一版 Kotlin"（装机后重编时手工递增）。 */
-    private val BUILD_TAG = "midstate-2026-10-14j"
+    /** 本文件代码版本标记：现在**跟构建走**。原先是写死的 `midstate-2026-10-14j`，模块已经
+     *  3.1.0 而导出里还显示 10-14 ⇒ 无法回答"用户现在跑的 :ui 是不是这份代码"，
+     *  而这恰好是"装完没重启、:ui 仍在跑旧 dex"的唯一判据（issue #18 判读卡在这里）。
+     *  只标识 Kotlin 构建，不代表 APK 的 versionCode（那看 SelfCheck 的"磁盘vc"）。 */
+    private val BUILD_TAG = "ui-" + com.lsp.hypersidebar.BuildConfig.VERSION_CODE
     private val AUTH_PROPS = PropNames.EVOKE_PROPS
     /** [pollNativeAuth] 的三种结果（见该函数注释）。 */
     private val AUTH_NONE = 0

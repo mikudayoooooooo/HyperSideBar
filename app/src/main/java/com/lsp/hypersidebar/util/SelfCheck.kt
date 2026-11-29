@@ -41,27 +41,86 @@ private const val LOG_TAIL_PER_PROC = Int.MAX_VALUE
  */
 object SelfCheck {
 
-    /** 有序 ping 可等待版（ModuleProbe 的同步变体）；3s 超时按无应答兜底。
-     *  token 非空时随探针附带——:ui 接收器做令牌握手（code 5 = 不匹配），
-     *  用于拆开 ":ui 进程死" 与 ":ui 活但持旧令牌拒收" 这对同症 */
-    private suspend fun probe(context: Context, intent: Intent, token: String? = null): Int =
-        withTimeout(3_000L) {
-            suspendCancellableCoroutine { cont ->
-                runCatching {
-                    RelayToken.attach(intent, token)
-                    context.sendOrderedBroadcast(
+    /**
+     * 探针应答（2026-11-26，issue #18）：`code` + 状态载荷。
+     *
+     * 载荷缺失有两种含义，都必须能区分：① 目标进程死了/接收器没注册；② 它跑的还是
+     * 本版之前的代码（没有 status 这一段）。后者正是"装完没重启"的典型假阴性。
+     */
+    private data class ProbeReply(val code: Int, val status: String?)
+
+    /** 有序 ping 可等待版（ModuleProbe 的同步变体）；3s 超时按无应答兜底。 */
+    private suspend fun probeReply(
+        context: Context,
+        intent: Intent,
+        token: String? = null,
+    ): ProbeReply = withTimeout(3_000L) {
+        suspendCancellableCoroutine { cont ->
+            runCatching {
+                RelayToken.attach(intent, token)
+                context.sendOrderedBroadcast(
                     intent, null,
                     object : android.content.BroadcastReceiver() {
                         override fun onReceive(c: Context?, i: Intent?) {
-                            if (cont.isActive) cont.resume(resultCode)
+                            if (!cont.isActive) return
+                            val status = runCatching {
+                                getResultExtras(false)?.getString(PrefKeys.PROBE_EXTRA_STATUS)
+                            }.getOrNull()
+                            cont.resume(ProbeReply(resultCode, status))
                         }
                     },
                     Handler(Looper.getMainLooper()), PrefKeys.PROBE_CODE_DEAD, null, null
                 )
             }.onFailure {
-                if (cont.isActive) cont.resume(PrefKeys.PROBE_CODE_DEAD)
+                if (cont.isActive) cont.resume(ProbeReply(PrefKeys.PROBE_CODE_DEAD, null))
             }
         }
+    }
+
+    /** 只要结果码的老调用点（触发端探针）。 */
+    private suspend fun probe(context: Context, intent: Intent, token: String? = null): Int =
+        probeReply(context, intent, token).code
+
+    /** 解析 `k=v;k=v` 载荷（见 [PrefKeys.PROBE_EXTRA_STATUS]）。internal 供单测覆盖判定阶梯。 */
+    internal fun parseStatus(s: String?): Map<String, String> =
+        s?.split(';')?.mapNotNull { seg ->
+            val i = seg.indexOf('=')
+            if (i <= 0) null else seg.substring(0, i).trim() to seg.substring(i + 1).trim()
+        }?.toMap() ?: emptyMap()
+
+    /**
+     * 触发链判定（issue #18）：把"两个进程各自的自述"折成一句话。
+     *
+     * 判据顺序刻意按"最上游、最不可能误判"排：先排陈旧 dex（不然一切读数都不可信），
+     * 再排 uid（H1）、再排投递（H2/H1）、再排门（H3）、再排令牌（H4），最后才归到状态机（H5）。
+     * 纯函数，见 `StreamHopVerdictTest`。
+     */
+    internal fun verdictStreamHop(sys: Map<String, String>, ui: Map<String, String>): String = when {
+        ui.isEmpty() ->
+            "【无法判定】:ui 未应答或仍是旧代码（无 status）⇒ 先重启手机再试；它跑旧 dex 时一切读数无效"
+        ui["build"].isNullOrEmpty() ->
+            "【无法判定】:ui 应答但无 build 标记 ⇒ 旧代码"
+        ui["sink"] != "on" ->
+            "【H5'】:ui 的 relay sink 未注册（sink=${ui["sink"]}）⇒ arm 失败，看 [ui] 段 register 日志"
+        sys.isEmpty() ->
+            "【H1/H2】SystemUI 未应答（进程死或旧代码）⇒ 无法读转发侧事实"
+        sys["sameUid"] == "0" ->
+            "【H1 实锤】两端 uid 不同（${sys["selfUid"]} vs ${sys["targetUid"]}）：" +
+                "旧版 NOT_EXPORTED 必丢，本版 EXPORTED+令牌 应已修复；若仍丢看 AMS 痕迹行"
+        (sys["enq"]?.toLongOrNull() ?: 0L) > 0L && (ui["rxIntent"]?.toLongOrNull() ?: 0L) == 0L ->
+            "【H1/H2】SystemUI 已入队/已发（bc=${sys["bc"]} fail=${sys["fail"]}）但 :ui 零接收" +
+                " ⇒ 广播根本没到：看 AMS 痕迹；无 AMS 行则疑后台限制/包名解析"
+        (ui["rejToken"]?.toLongOrNull() ?: 0L) > 0L ->
+            "【H4】:ui 收到但令牌闸拒绝（rejToken=${ui["rejToken"]}）⇒ 两端令牌不同步"
+        (ui["rejGate"]?.toLongOrNull() ?: 0L) > 0L ->
+            "【H3】:ui 收到但被门拦（rejGate=${ui["rejGate"]}，gate=${ui["gate"] ?: "?"}）" +
+                " ⇒ isOs4/mod/brk/dead 里哪一项为 0"
+        (ui["lagMax"]?.toLongOrNull() ?: 0L) > 300L ->
+            "【H2 实锤】:ui 收到了但延迟 ${ui["lagMax"]}ms ⇒ 投递被压后，流到得比手慢"
+        (ui["accepted"]?.toLongOrNull() ?: 0L) > 0L ->
+            "【投递与门都正常】⇒ 问题在状态机：看 [ui] 段的 `fan end … reason=` 行"
+        else ->
+            "【无足够事实】SystemUI/UI 都没有计数 ⇒ 可能是全新安装还没做过手势"
     }
 
     private fun decodeProbe(code: Int): String = when (code) {
@@ -90,10 +149,21 @@ object SelfCheck {
             // OTA 后用户就是被这一行带偏的（真因在 native 锚点，自检正文看不出）。
             val os4NativeHome = runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
             val relayToken = RelayToken.read(prefs)
-            val executor = probe(
+            val uiReply = probeReply(
                 context,
                 Intent(ACTION_FAN_LAUNCH)
                     .setPackage(HostPackages.UI_HOST)
+                    .putExtra(PrefKeys.PROBE_EXTRA, true),
+                relayToken
+            )
+            val executor = uiReply.code
+            // 触发链取证（2026-11-26，issue #18）：SystemUI 侧首次可问。
+            // OS4 竖屏唯一的驱动源是它的 spy ⇒ "发没发出去/两端 uid 是否相同/队列等了多久"
+            // 全在这一条应答里，用户不必再敲 adb。
+            val sysReply = probeReply(
+                context,
+                Intent(PrefKeys.PROBE_ACTION_SYSTEMUI)
+                    .setPackage(HostPackages.SYSTEM_UI)
                     .putExtra(PrefKeys.PROBE_EXTRA, true),
                 relayToken
             )
@@ -203,6 +273,31 @@ object SelfCheck {
                     }) + " (code=$home)"
                 )
                 appendLine("执行端 (com.miui.securitycenter:ui): ${decodeProbe(executor)} (code=$executor)")
+                appendLine()
+                // ===== 触发链取证（2026-11-26，issue #18）=====
+                // 为什么单独一段：这条 hop 的三处失败（没投递 / 到了被门拦 / 到了但太晚）
+                // 原先全静默，导出里只剩"前两环正常、第三环空白"。#18 两例用户都无法提供
+                // adb logcat，所以这一段把两端自述 + AMS 痕迹一次给全，判定也直接算出来。
+                appendLine("== 触发链取证（SystemUI spy → :ui 广播 hop）==")
+                appendLine("SystemUI 侧: " + (sysReply.status ?: "无应答 / 旧代码（未回带 status）"))
+                appendLine(":ui 侧     : " + (uiReply.status ?: "无应答 / 旧代码（未回带 status）"))
+                val ams = runCatching {
+                    NativeRootProbe.grepLogcat(
+                        "Permission Denial|not exported|Background execution not allowed", 20
+                    )
+                }.getOrNull()
+                if (ams.isNullOrBlank()) {
+                    appendLine("AMS 痕迹  : 无 / 不可读（root 不可用，或本设备确实没有拒绝/延后记录）")
+                } else {
+                    appendLine("AMS 痕迹  :")
+                    ams.lineSequence().filter { it.isNotBlank() }.take(20)
+                        .forEach { appendLine("  $it") }
+                }
+                appendLine(
+                    "★ 判定    : " + verdictStreamHop(
+                        parseStatus(sysReply.status), parseStatus(uiReply.status)
+                    )
+                )
                 appendLine()
                 appendLine("== 开关与状态 ==")
                 appendLine("模块启用开关(应用内): ${runCatching { prefs.getBoolean(PrefKeys.ENABLED, true) }.getOrDefault(true)}")

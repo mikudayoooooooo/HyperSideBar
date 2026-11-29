@@ -55,7 +55,10 @@ android {
         //         + 快捷方式保存防整表覆盖；均无包名断代，2.2.0 用户可直接覆盖安装
         // 2.3.1 = OS4 侧滑停顿以系统返回手势已认领为前提（系统手势门）
         //         + 竖屏扇形张角固定为配置值（修靠上/靠下留白）；无包名断代，可直接覆盖安装
-        versionName = "3.1.0"
+        // 3.1.1 = issue #17 两条（sheet IME 位移/选择器返回层级、OS2/3 快捷方式改走 :ui）
+        //         + issue #18（SystemUI→:ui 广播被 AMS 丢弃 ⇒ 竖屏侧边手势在部分机型完全不触发）
+        //         + 触发链取证内建（自检报告自带判定，不再需要 adb）。无包名断代，可直接覆盖安装
+        versionName = "3.1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

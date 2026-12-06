@@ -367,12 +367,18 @@ class FanMenuController(
                         (android.os.SystemClock.elapsedRealtime() - showStartElapsed).toInt()
                     )
                     exitAfterLaunch = true
-                    if (isAllApps) {
-                        launchStrategy.launchAllApps(context, frozenSource)
-                    } else {
-                        launchStrategy.launchFreeform(context, appInfo.packageName, frozenSource)
+                    // 启动前先摘窗（2026-12-06 用户实测）：目标若在启动瞬间截屏（超级小爱识屏），
+                    // 150ms 的收拢动画还没画完就会被拍进去。hideForLaunch 等下一帧再回调启动。
+                    val h = host
+                    val launch = {
+                        if (isAllApps) {
+                            launchStrategy.launchAllApps(context, frozenSource)
+                        } else {
+                            launchStrategy.launchFreeform(context, appInfo.packageName, frozenSource)
+                        }
+                        hideAll()
                     }
-                    hideAll()
+                    if (h != null) h.hideForLaunch { launch() } else launch()
                 }
             }
 
@@ -382,12 +388,18 @@ class FanMenuController(
                 if (context != null) {
                     // 组不在回调里出现：组图标的展开由宿主弹层自理（ComposeFanHost.openGroupPopup），
                     // 弹层子项也走本回调，且子项恒无 group。
+                    val handler = appInfo.actionHandle
                     when {
-                        appInfo.actionHandle != null -> {
+                        handler != null -> {
                             StatsRecorder.onShortcut()
                             exitAfterLaunch = true
-                            appInfo.actionHandle.invoke(context)
-                            dismiss()
+                            // 同上：先摘窗再触发动作（快捷项同样可能是截屏/识屏类目标）
+                            val h = host
+                            val act = {
+                                handler.invoke(context)
+                                dismiss()
+                            }
+                            if (h != null) h.hideForLaunch { act() } else act()
                         }
                         else -> {
                             // 防御分支：快捷项理论上均携带 actionHandle

@@ -1774,9 +1774,38 @@ object SystemUiInputSpy {
         takeoverPilfered = false
     }
 
+    /**
+     * 系统表面（QS/通知栏/锁屏/bouncer）是否正挡住整条手势流。
+     *
+     * 判据复用 [FreeformBlankTapHook.systemSurfaceOnTop]（同一套 Dagger + 7 个 boolean 反射，
+     * 本进程=SystemUI，探针在这里才可用）。
+     *
+     * **只拦 `true`**：探针解析失败（null）时不拦——探针在某个 ROM 上失配就把扇形整条禁用，
+     * 代价远大于症状本身（漏拦=回到现状，误拦=功能全灭）。
+     */
+    private fun systemSurfaceBlocking(): Boolean {
+        val h = FreeformBlankTapHook.current ?: return false
+        val onTop = runCatching { h.systemSurfaceOnTop(appContext) }.getOrNull()
+        if (onTop != true) return false
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - surfaceBlockedAtMs > 1_000L) {
+            surfaceBlockedAtMs = now
+            HLog.i(TAG, "skip gesture: system surface on top (QS/shade/lock/bouncer)")
+        }
+        return true
+    }
+
+    /** 系统表面闸的日志节流时间戳（每次拦只记一行/秒，热路径零字符串构造）。 */
+    private var surfaceBlockedAtMs = 0L
+
     private fun forwardIfNeeded(ev: MotionEvent, w: Int, h: Int) {
         val a = ev.actionMasked
         if (a == MotionEvent.ACTION_DOWN) {
+            // 系统表面闸（2026-12-06 用户实测）：QS/通知栏展开时，边缘返回手势会照常被当成
+            // 条带流转发 → :ui 状态机启动 → native 授权 → 扇形弹在面板之上、还能选中条目。
+            // 必须排在一切分类/登记之前：一旦 tracksPut，后面的 MOVE/UP 会被当作已登记流
+            // 继续转发（见下方 `tracksGet(ev.downTime) ?: return`）。
+            if (systemSurfaceBlocking()) return
             // 消费方预筛（2026-11-12，issue #12）：OS2/3 的 strip 流在 :ui 侧 100% 被丢弃，
             // 但原实现仍按 ~60 次/秒广播 ⇒ 主线程 monitor ack 超时。这里先按可跨进程观测的
             // 代理门（moduleEnabled && os4）拦；收端仍保留精确门（breaker/DataDead/兜底）。

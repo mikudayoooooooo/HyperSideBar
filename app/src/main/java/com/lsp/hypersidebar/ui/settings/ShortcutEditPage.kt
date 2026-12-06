@@ -305,9 +305,21 @@ internal fun ShortcutEditPage(
                             )
                         }
                         ShortcutKind.SHORTCUT_ID -> {
-                            // 动态/固定快捷方式：目标 intent 非桌面不可见，只读展示 id
-                            Text(text = stringResource(R.string.shortcut_package_optional), style = MiuixTheme.textStyles.body1)
-                            Spacer(Modifier.height(8.dp))
+                            // 动态/固定快捷方式：目标 intent 非桌面不可见，只读展示**键值对**。
+                            // 原实现只有一行：标签写"包名（可选）"、值却是 shortcutId ⇒ 用户
+                            // 无法核对"这个 ID 属于哪个包"（issue #20 的作者就一度误以为是包名填错）。
+                            Text(text = stringResource(R.string.shortcut_package_label), style = MiuixTheme.textStyles.body1)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = shortcut.packageName
+                                    ?: shortcut.iconPackageName
+                                    ?: "?",
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                style = MiuixTheme.textStyles.footnote1
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(text = stringResource(R.string.shortcut_id_label), style = MiuixTheme.textStyles.body1)
+                            Spacer(Modifier.height(4.dp))
                             Text(
                                 text = shortcut.shortcutId ?: "?",
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,

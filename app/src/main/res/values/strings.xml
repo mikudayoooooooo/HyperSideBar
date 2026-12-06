@@ -168,6 +168,10 @@
     <string name="shortcut_intent_uri_hint">输入 Intent URI</string>
     <string name="shortcut_package_optional">包名（可选）</string>
     <string name="shortcut_package_optional_hint">目标应用包名</string>
+    <!-- SHORTCUT_ID 只读区（2026-12-06，issue #20）：必须同时显示"包名 + ID"，
+         原来只有一行且标签写着"包名"、值却是 shortcutId，用户无从核对两者是否配套 -->
+    <string name="shortcut_package_label">包名</string>
+    <string name="shortcut_id_label">快捷方式 ID</string>
     <string name="shortcut_service_name">服务名称</string>
     <string name="shortcut_service_name_hint">输入服务类名</string>
     <string name="shortcut_service_extras_title">动作与参数（可选）</string>

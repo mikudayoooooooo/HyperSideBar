@@ -79,6 +79,24 @@ object PrefKeys {
     const val FREEFORM_STATE_EXTRA = "state"
     const val FREEFORM_STATE_TO_HOME = "toHome"
 
+    // ===== 系统表面状态（2026-12-06，OS3/launcher 路径）=====
+    /** SystemUI → launcher：QS/通知栏/锁屏/bouncer 是否正压在顶层。
+     *
+     *  为什么需要：OS3 竖屏扇形由 **launcher** 的 `EdgeGestureHook` 触发，而读 shade 状态的
+     *  反射实现只在 SystemUI 进程可用（Dagger → NotificationShadeWindowController）。launcher
+     *  拿不到就在 QS 上照样弹扇（真机 2026-12-06 确认）。
+     *  SystemUI 每 2s 轮询一次状态：变化即发；`blocked=true` 期间额外发心跳（接收方有 TTL，
+     *  不刷就会过期放行）。OS4 走 [com.lsp.hypersidebar.hook.SystemUiInputSpy] 自己的同步闸，
+     *  不依赖本通道。 */
+    const val SYSTEM_SURFACE_STATE = "com.lsp.hypersidebar.SYSTEM_SURFACE_STATE"
+    const val SYSTEM_SURFACE_EXTRA_BLOCKED = "blocked"
+    /** launcher → SystemUI：主动问一次当前状态（有序广播，resultData = "1"/"0"/""）。
+     *
+     *  为什么需要：只靠 2s 轮询时，"下拉面板后立刻侧滑"会撞上还停在 `blocked=false` 的
+     *  旧值 ⇒ 扇形先出来、下一次轮询再被收掉（真机 2026-12-06 反馈的闪一下）。手势 DOWN
+     *  时补一次查询，等到 dwell 成立（≥250ms）时答案早已回来。 */
+    const val SYSTEM_SURFACE_QUERY = "com.lsp.hypersidebar.action.SURFACE_QUERY"
+
     // ===== B 路线跨进程通道（sys spy ⇄ :ui 状态机，2026-10-05）=====
     /** spy→:ui 带内手势事件转发（每事件一播，MotionEvent 直塞 extra） */
     const val SPY_STREAM_ACTION = "com.lsp.hypersidebar.action.SPY_GESTURE_EVENT"

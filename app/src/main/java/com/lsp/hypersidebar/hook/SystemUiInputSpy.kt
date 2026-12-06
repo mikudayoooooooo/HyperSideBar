@@ -1798,6 +1798,11 @@ object SystemUiInputSpy {
     /** 系统表面闸的日志节流时间戳（每次拦只记一行/秒，热路径零字符串构造）。 */
     private var surfaceBlockedAtMs = 0L
 
+    // 注：向 launcher/OS3 广播表面状态的轮询**不在这里**——OS3 上 spy 常 idle，
+    // 挂在 spy 里等于永不启动（2026-12-06 装机实测）。广播器见
+    // [SystemSurfaceBroadcaster]（由 SystemUiHook 的 arm 路径拉起，与 spy 无关）。
+    // 本文件只保留「自己这条流」的同步闸。
+
     private fun forwardIfNeeded(ev: MotionEvent, w: Int, h: Int) {
         val a = ev.actionMasked
         if (a == MotionEvent.ACTION_DOWN) {
@@ -1805,6 +1810,7 @@ object SystemUiInputSpy {
             // 条带流转发 → :ui 状态机启动 → native 授权 → 扇形弹在面板之上、还能选中条目。
             // 必须排在一切分类/登记之前：一旦 tracksPut，后面的 MOVE/UP 会被当作已登记流
             // 继续转发（见下方 `tracksGet(ev.downTime) ?: return`）。
+            // 同时由 [SystemSurfaceBroadcaster] 把状态推给 launcher（OS3 的扇形在那边触发）。
             if (systemSurfaceBlocking()) return
             // 消费方预筛（2026-11-12，issue #12）：OS2/3 的 strip 流在 :ui 侧 100% 被丢弃，
             // 但原实现仍按 ~60 次/秒广播 ⇒ 主线程 monitor ack 超时。这里先按可跨进程观测的

@@ -232,7 +232,10 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
 
     /** 宿主侧装配的唯一实现：attach（冷启动）与热重载重挂都走这里，全部幂等。 */
     private fun armHostSide(ctx: Context, via: String) {
-        // QS 点击接收器
+        // 系统表面状态广播（2026-12-06）：给 launcher 的扇形闸提供状态。
+        // 与 spy 解耦——OS3 上 spy 常 idle，挂在 spy 里等于永不启动（装机实测）。
+        runCatching { SystemSurfaceBroadcaster.start(ctx, prefs) }
+            .onFailure { HLog.w(TAG, "surface broadcaster start failed: ${it.message}") }        // QS 点击接收器
         if (clickReceiver == null) {
             clickCtx = ctx
             runCatching {
@@ -339,6 +342,8 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
      * 任一步失败只 `HLog.w`——释放失败不该让热重载整体失败（框架仍会换代）。
      */
     override fun releaseForReload() {
+        runCatching { SystemSurfaceBroadcaster.stop() }
+            .onFailure { HLog.w(TAG, "surface broadcaster stop failed: ${it.message}") }
         runCatching {
             val r = clickReceiver
             val c = clickCtx

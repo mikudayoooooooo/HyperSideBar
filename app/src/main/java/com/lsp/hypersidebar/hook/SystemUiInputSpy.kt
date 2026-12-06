@@ -214,6 +214,19 @@ object SystemUiInputSpy {
         val fb = cornerFallbackActive()
         val bt = blankTapActive()
         val need = SpyInputPolicy.needed(m, os4, cs, fb, bt)
+        // 暂停态自愈（2026-12-06，真机踩到）：恢复此前只靠 ACTION_SCREEN_ON/USER_PRESENT。
+        // 但"锁屏期间完成 arm ⇒ 暂停；解锁广播在 monitor 就绪前发出"时，广播错过一次就
+        // 永久停摆——今天两次都是这个形态（扇形整条不响应）。这里用已存在的 2s 消费方
+        // 轮询兜底：只要屏幕变可用就立刻恢复，最坏延迟 2s，不依赖任何广播。
+        if (need && deafPausedLogged && !released && canRebuildDeafMonitor()) {
+            val hR = inputHandler
+            if (hR != null) {
+                HLog.i(TAG, "deaf-check resumed by consumer recheck（2s 兜底，补广播错过）")
+                hR.removeCallbacks(deafCheckRunnable)
+                deafPausedLogged = false
+                hR.post(deafCheckRunnable)
+            }
+        }
         if (!need && started) {
             inputHandler?.post { disposeForIdle() }
         } else if (need && !started) {
@@ -249,6 +262,20 @@ object SystemUiInputSpy {
             inputHandler = android.os.Handler(t.looper)
         }
         ensureScreenReceiver()
+        // 自愈盲区补丁（2026-12-06）：恢复此前只靠 ACTION_SCREEN_ON / USER_PRESENT 广播，
+        // 一旦错过（SystemUI 在熄屏窗口里被 kill/重启，或点亮发生在接收器注册之前），
+        // deaf-check 就永久停摆 ⇒ 建不出 monitor ⇒ 扇形整条静默失效直到下次真实亮屏
+        // （今天真机踩到：kill SystemUI 后手势零响应、日志只有一行 paused）。
+        // 装配时补一次无条件恢复：屏幕是亮的就立刻跑一轮 deafCheck，不等广播。
+        val hInit = inputHandler
+        if (hInit != null && canRebuildDeafMonitor()) {
+            hInit.post {
+                if (released) return@post
+                HLog.i(TAG, "deaf-check resumed at arm（补盲区：不等亮屏广播）")
+                deafPausedLogged = false
+                deafCheckRunnable.run()
+            }
+        }
     }
 
     /**
@@ -287,19 +314,20 @@ object SystemUiInputSpy {
     }
 
     /**
-     * 是否允许在"观察窗到点"时重建：息屏或锁屏时返回 false（没有可用的触摸源，
-     * 重建只会刷日志/通道）。读不到 Power/Keyguard 时按 true（保持旧行为）。
+     * 是否允许在"观察窗到点"时重建：息屏时返回 false（没有可用的触摸源，
+     * 重建只会刷日志/通道）。
+     *
+     * **不看 keyguard**（2026-12-06 真机修正）：原先 `KeyguardManager.isKeyguardLocked`
+     * 也参与判定，但这台 MIUI 在**已解锁**状态下该值仍可能为 true（`dumpsys window`
+     * 的 `isKeyguardShowing=false` 与之矛盾）⇒ 暂停后 `canRebuild` 恒 false、永不自愈，
+     * 表现为"界面一切正常、扇形彻底没反应"。锁屏只影响触摸落在哪，不影响我们是否需要
+     * 保有一个 monitor；屏幕亮着就应该维持/重建。
      */
     private fun canRebuildDeafMonitor(): Boolean {
         val ctx = appContext ?: return true
-        val interactive = runCatching {
+        return runCatching {
             ctx.getSystemService(android.os.PowerManager::class.java)?.isInteractive ?: true
         }.getOrDefault(true)
-        if (!interactive) return false
-        val locked = runCatching {
-            ctx.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked ?: false
-        }.getOrDefault(false)
-        return !locked
     }
 
     /** 建发送线程（只在 attemptStart 里调；幂等）。 */
@@ -439,7 +467,8 @@ object SystemUiInputSpy {
         if (!canRebuildDeafMonitor()) {
             if (!deafPausedLogged) {
                 deafPausedLogged = true
-                HLog.i(TAG, "spy deaf-check paused: screen off/locked (no rebuild)")
+                HLog.i(TAG, "spy deaf-check paused: screen off/locked（此期间不重建 monitor，" +
+                    "扇形/接管在 OS4 上不可用；亮屏或下次 arm 会恢复）")
             }
             inputHandler?.removeCallbacks(deafCheckRunnable)
             inputHandler?.postDelayed(deafCheckRunnable, DEAF_CHECK_SCREEN_OFF_MS)

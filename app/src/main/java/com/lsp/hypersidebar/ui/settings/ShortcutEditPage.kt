@@ -59,6 +59,8 @@ private const val TAG = "ShortcutSettings"
  */
 internal class ShortcutEditBar {
     var onSave: (() -> Unit)? = null
+    /** 离开草稿页时把**当前编辑内容**快照出去（2026-12-06）。 */
+    var onBackSnapshot: (() -> ShortcutAction)? = null
 }
 
 @Composable
@@ -115,8 +117,14 @@ internal fun ShortcutEditPage(
         }
     }
 
-    // 顶栏 ✓ = 保存（内容与原底部保存按钮逐行一致）
-    fun saveAction() {
+    /**
+     * 把页面局部状态收成一条 ShortcutAction（2026-12-06）。
+     * 保存与"返回时快照"共用——否则从草稿页退回选择器再进来，用户改过的名称/参数会丢
+     * （局部 state 随页面销毁，草稿对象里还是旧值）。
+     *
+     * 注意：Kotlin 局部函数按声明顺序可见，本函数必须排在 [saveAction] 之前。
+     */
+    fun snapshot(): ShortcutAction {
         val updated = shortcut.copy(
             label = label.ifEmpty { context.getString(R.string.shortcut_unnamed) },
             packageName = when (shortcut.kind) {
@@ -146,7 +154,12 @@ internal fun ShortcutEditPage(
                 else -> shortcut.iconPackageName
             }
         )
-        onSave(updated)
+        return updated
+    }
+
+    // 顶栏 ✓ = 保存（内容与原底部保存按钮逐行一致）
+    fun saveAction() {
+        onSave(snapshot())
     }
 
     /** 试启动：草稿页与 sheet 内嵌表单共用。 */
@@ -197,8 +210,16 @@ internal fun ShortcutEditPage(
     }
 
     if (bar != null) {
-        SideEffect { bar.onSave = { saveAction() } }
-        DisposableEffect(Unit) { onDispose { bar.onSave = null } }
+        SideEffect {
+            bar.onSave = { saveAction() }
+            bar.onBackSnapshot = { snapshot() }
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                bar.onSave = null
+                bar.onBackSnapshot = null
+            }
+        }
     }
 
     LazyColumn(

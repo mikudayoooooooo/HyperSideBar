@@ -139,9 +139,21 @@ internal fun ShortcutListPage(
      * 选中目标 → 进入 sheet 内的草稿步骤（名称/测试/保存都在这里，不跳页）。
      * 跳页会叠两套动画、且丢失 sheet 上下文，用户反馈"有点奇怪"。
      */
+    /** 是否指向同一个启动目标（kind + 包 + 组件/服务 + shortcutId）；本地函数内的判断。 */
+    val sameTarget: (ShortcutAction, ShortcutAction) -> Boolean = { a, b ->
+        a.kind == b.kind &&
+            a.packageName == b.packageName &&
+            a.activityName == b.activityName &&
+            a.serviceName == b.serviceName &&
+            a.shortcutId == b.shortcutId
+    }
+
     fun toDraft(action: ShortcutAction) {
         HLog.i("AddShortcut", "toDraft kind=${action.kind} label='${action.label}'")
-        draftShortcut = action
+        val prev = draftShortcut
+        // 从草稿页退回选择器、再选中**同一目标**时复用原草稿：保留用户已填的名称/动作/参数，
+        // 否则"返回再进来"等于清空（与 handleBack 的分级返回配套，2026-12-06）。
+        draftShortcut = if (prev != null && sameTarget(prev, action)) prev else action
         addStep = 2
     }
 
@@ -527,6 +539,7 @@ internal fun ShortcutListPage(
         atStoreCap = atStoreCap,
         draft = draftShortcut,
         draftBar = draftBar,
+        onDraftChange = { draftShortcut = it },
         prefs = effectivePrefs,
         onSaved = { updated ->
             HLog.i("AddShortcut", "draft saved: kind=${updated.kind} label='${updated.label}'")
@@ -594,6 +607,8 @@ private fun AddShortcutSheet(
     atStoreCap: Boolean,
     draft: ShortcutAction?,
     draftBar: ShortcutEditBar,
+    /** 草稿页返回时把**当前编辑内容**写回上层草稿（否则页面局部 state 一销毁，改动全丢）。 */
+    onDraftChange: (ShortcutAction) -> Unit,
     prefs: SharedPreferences,
     onSaved: (ShortcutAction) -> Unit
 ) {
@@ -611,7 +626,20 @@ private fun AddShortcutSheet(
     val pickerBackBar = remember { PickerBackBar() }
     val handleBack: () -> Unit = {
         if (pickerBackBar.onBack?.invoke() != true) {
-            if (step == 0) onDismiss() else onStepChange(0)
+            // 分级返回（2026-12-06）：草稿页(2) → 回到选择结果(1)，**保留草稿**；
+            // 选择器(1) → 回入口(0)；入口(0) → 关闭。
+            // 旧实现是 `if (step == 0) onDismiss() else onStepChange(0)`——从草稿页点左上
+            // 会直接跳回入口并把 draftShortcut 清空，用户填的内容全丢（用户实测反馈）。
+            when {
+                // 草稿页 → 先把页面里改过的内容快照回草稿，再回选择结果。
+                // 只切 step 不 snapshot 的话，草稿对象仍是旧值（页面局部 state 已销毁）。
+                step >= 2 -> {
+                    draftBar.onBackSnapshot?.invoke()?.let(onDraftChange)
+                    onStepChange(1)
+                }
+                step == 1 -> onStepChange(0)
+                else -> onDismiss()
+            }
         }
     }
     OverlayBottomSheet(

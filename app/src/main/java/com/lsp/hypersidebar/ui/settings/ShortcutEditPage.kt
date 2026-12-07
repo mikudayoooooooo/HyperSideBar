@@ -1,5 +1,8 @@
 package com.lsp.hypersidebar.ui.settings
 
+import com.lsp.hypersidebar.util.HLog
+import com.lsp.hypersidebar.util.PackageInference
+import android.widget.Toast
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
@@ -108,6 +111,25 @@ internal fun ShortcutEditPage(
     // 从 targetSpec 推导 pkg/act（纯函数，随输入与包列表变化重算）
     val resolved = remember(targetSpec, installedPkgs) {
         splitTargetSpec(targetSpec, installedPkgs)
+    }
+
+    // 包名自动推导（2026-12-07，用户要求不占按钮位）：Intent URI 变化后 debounce 一下，
+    // 只用「唯一确定」的结果回填空着的包名字段——已填的值一律不动（尊重用户输入），
+    // 多候选/无解静默跳过（写日志），绝不替用户猜。
+    LaunchedEffect(intentUri) {
+        val raw = intentUri.trim()
+        if (raw.isEmpty()) return@LaunchedEffect
+        delay(500)
+        if (packageName.isNotBlank()) return@LaunchedEffect
+        val result = withContext(Dispatchers.IO) {
+            runCatching { inferTargetPackage(context, raw) }.getOrNull()
+        }
+        if (result is PackageInference.Result.Unique && packageName.isBlank()) {
+            packageName = result.packageName
+            HLog.i(TAG, "auto package: ${result.packageName} (${result.source}) from intent uri")
+        } else if (result != null) {
+            HLog.i(TAG, "auto package skipped: $result")
+        }
     }
 
     LaunchedEffect(testResult) {
@@ -515,5 +537,33 @@ private fun ActionExtrasFields(
         value = extras,
         onValueChange = onExtrasChange,
         label = stringResource(R.string.shortcut_service_extras_hint)
+    )
+}
+
+
+/**
+ * 从 Intent URI 推导目标包名（2026-12-07）。
+ *
+ * 解析复用 [IntentUriSpec] 的形态规范化，与启动路径同源；候选来自
+ * `queryIntentActivities`，最终判定交给纯逻辑 [PackageInference]。
+ */
+private fun inferTargetPackage(context: android.content.Context, raw: String): PackageInference.Result {
+    val normalized = com.lsp.hypersidebar.util.IntentUriSpec.toIntentUriScheme(raw)
+    val intent = if (normalized != null) {
+        android.content.Intent.parseUri(normalized, android.content.Intent.URI_INTENT_SCHEME)
+            .also { it.removeCategory(android.content.Intent.CATEGORY_BROWSABLE) }
+    } else {
+        android.content.Intent(
+            android.content.Intent.ACTION_VIEW, android.net.Uri.parse(raw)
+        )
+    }
+    val resolved = runCatching {
+        context.packageManager.queryIntentActivities(intent, 0)
+            .mapNotNull { it.activityInfo?.packageName }
+    }.getOrDefault(emptyList())
+    return PackageInference.decide(
+        componentPkg = intent.component?.packageName,
+        intentPkg = intent.`package`,
+        resolved = resolved
     )
 }

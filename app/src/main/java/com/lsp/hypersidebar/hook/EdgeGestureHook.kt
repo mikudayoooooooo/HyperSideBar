@@ -180,6 +180,16 @@ class EdgeGestureHook(
     private var shortcutLaunchReceiver: BroadcastReceiver? = null
     private var registeredCtx: android.content.Context? = null
 
+    // ===== 系统表面状态（2026-12-06，OS3 竖屏）=====
+    // OS3 的扇形在本进程触发，而读 QS/锁屏状态的反射通道只在 SystemUI 可用
+    // （Dagger → NotificationShadeWindowController）。SystemUI 每 2s 广播一次状态，
+    // 这里缓存并按 [com.lsp.hypersidebar.util.SurfaceGate] 的 TTL 判定新鲜度。
+    private var surfaceStateReceiver: BroadcastReceiver? = null
+    @Volatile private var surfaceBlocked = false
+    @Volatile private var surfaceBlockedAtMs = 0L
+    private var surfaceBlockedLogAtMs = 0L
+    private var surfaceQueryAtMs = 0L
+
     // ===== 底角斜滑（N1，仅竖屏，opt-in）=====
     // NavStubView.onTouchEvent 入口；CornerTrigger 纯逻辑判定，本类负责消费/呼出。
     private val cornerTrigger = CornerTrigger()
@@ -310,6 +320,7 @@ class EdgeGestureHook(
         // 本进程三个接收器都用这个 ctx 注册，所以在这里就记下，别等到 probe 那一支里记
         // （probe 注册失败时也要能注销 manifest/shortcut 那两个）。
         registeredCtx = ctx
+        registerSurfaceStateReceiver(ctx)
         // 转屏收敛（2026-11-11 M25）：launcher 侧同样撤在途 show / 收已落地扇形。
         if (rotationCallbacks == null) {
             runCatching {
@@ -554,11 +565,13 @@ class EdgeGestureHook(
                 probeReceiver?.let { c.unregisterReceiver(it) }
                 manifestShortcutsReceiver?.let { c.unregisterReceiver(it) }
                 shortcutLaunchReceiver?.let { c.unregisterReceiver(it) }
+                surfaceStateReceiver?.let { c.unregisterReceiver(it) }
             }
         }.onFailure { HLog.w(TAG, "receiver unregister failed: ${it.message}") }
         probeReceiver = null
         manifestShortcutsReceiver = null
         shortcutLaunchReceiver = null
+        surfaceStateReceiver = null
         registeredCtx = null
         probeRegistered = false
         runCatching {
@@ -680,6 +693,11 @@ class EdgeGestureHook(
             if (cornerTrigger.claimed) cornerTrigger.reset()
             return false
         }
+        // 系统表面闸（2026-12-06）：底角同样不接管，透传原生
+        if (systemSurfaceBlocked()) {
+            if (cornerTrigger.claimed) cornerTrigger.reset()
+            return false
+        }
         // 熔断门：新手势不再接管；手动重试仅在熔断态检查（DOWN 高频路径不碰）
         if (breaker.open) {
             if (ev.actionMasked == MotionEvent.ACTION_DOWN) breaker.maybeManualReset()
@@ -700,6 +718,7 @@ class EdgeGestureHook(
                 downY = ev.rawY
                 cornerSeq++
                 gestureSeq++
+                requestSurfaceState()   // 底角同样在 DOWN 时问一次（400ms 节流）
                 fanSeenThisGesture = false
                 // 呼出确认距离：唯一定义源 GestureThresholds.SWIPE_CONFIRM_DP（2026-10-31 起不可调），
                 // DOWN 一次缓存整条手势
@@ -881,6 +900,91 @@ class EdgeGestureHook(
         return true
     }
 
+    /**
+     * 系统表面状态接收器（2026-12-06）：SystemUI 广播「QS/通知栏/锁屏/bouncer 是否在上」。
+     *
+     * 为什么必须在 launcher 侧也判：OS3 竖屏扇形由本进程的 `EdgeGestureHook` 触发，
+     * 真机实测 QS 展开时边缘停顿仍会弹扇并选中条目。判据本体在 SystemUI（它能读到
+     * `NotificationShadeWindowController`），本进程只做缓存 + TTL（见 `SurfaceGate`）。
+     *
+     * 生命周期：与其它三个接收器同源——[armHostSide] 注册（幂等）、[releaseForReload] 注销；
+     * 漏了注销就会在热重载后钉住旧代 classloader。
+     */
+    private fun registerSurfaceStateReceiver(ctx: android.content.Context) {
+        if (surfaceStateReceiver != null) return
+        runCatching {
+            val r = object : BroadcastReceiver() {
+                override fun onReceive(c: android.content.Context, intent: Intent) {
+                    val prev = surfaceBlocked
+                    surfaceBlocked = intent.getBooleanExtra(
+                        com.lsp.hypersidebar.prefs.PrefKeys.SYSTEM_SURFACE_EXTRA_BLOCKED, false
+                    )
+                    surfaceBlockedAtMs = android.os.SystemClock.elapsedRealtime()
+                    // 只在变化时记一行：这是跨进程链路唯一的到达证据（排查"闸没生效"时先看它）
+                    if (prev != surfaceBlocked) {
+                        HLog.i(TAG, "surface state ← blocked=$surfaceBlocked")
+                    }
+                }
+            }
+            ctx.registerReceiver(
+                r,
+                android.content.IntentFilter(com.lsp.hypersidebar.prefs.PrefKeys.SYSTEM_SURFACE_STATE),
+                android.content.Context.RECEIVER_EXPORTED
+            )
+            surfaceStateReceiver = r
+            HLog.i(TAG, "surface state receiver registered")
+        }.onFailure { HLog.w(TAG, "surface state receiver failed: ${it.message}") }
+    }
+
+    /** 系统表面是否正压在顶层：真 ⇒ 本次手势不接管，交给原生（让系统自己收面板）。 */
+    private fun systemSurfaceBlocked(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val blocked = com.lsp.hypersidebar.util.SurfaceGate.isBlocked(
+            surfaceBlocked, surfaceBlockedAtMs, now
+        )
+        if (blocked && now - surfaceBlockedLogAtMs > 1_000L) {
+            surfaceBlockedLogAtMs = now
+            HLog.i(TAG, "skip gesture: system surface on top (launcher side)")
+        }
+        return blocked
+    }
+
+    /**
+     * 手势 DOWN 时主动向 SystemUI 问一次表面状态（有序广播，400ms 节流）。
+     *
+     * 为什么不能只靠推送：SystemUI 的轮询是 2s，用户"下拉面板后立刻侧滑"时，
+     * launcher 手里还是 `blocked=false` 的旧值 ⇒ 扇形先出来、下一次轮询再把它收掉
+     * （真机 2026-12-06 反馈的"闪一下"）。DOWN 发问、dwell（≥250ms）后才 show，
+     * 答案早已回来，`postShowXxx` 里的二次判定就能干净地拦下。
+     */
+    private fun requestSurfaceState() {
+        val ctx = registeredCtx ?: return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - surfaceQueryAtMs < 400L) return
+        surfaceQueryAtMs = now
+        runCatching {
+            ctx.sendOrderedBroadcast(
+                Intent(com.lsp.hypersidebar.prefs.PrefKeys.SYSTEM_SURFACE_QUERY)
+                    .setPackage(com.lsp.hypersidebar.prefs.HostPackages.SYSTEM_UI),
+                null,
+                object : BroadcastReceiver() {
+                    override fun onReceive(c: android.content.Context, i: Intent) {
+                        val v = resultData
+                        if (v.isNullOrEmpty()) return
+                        val blocked = v == "1"
+                        val prev = surfaceBlocked
+                        surfaceBlocked = blocked
+                        surfaceBlockedAtMs = android.os.SystemClock.elapsedRealtime()
+                        if (prev != blocked) {
+                            HLog.i(TAG, "surface state (query) ← blocked=$blocked")
+                        }
+                    }
+                },
+                android.os.Handler(android.os.Looper.getMainLooper()), 0, null, null
+            )
+        }.onFailure { HLog.w(TAG, "surface query failed: ${it.message}") }
+    }
+
     private fun handleTouch(ev: MotionEvent, stub: View?): Boolean {
         // 数据源死亡停摆（迭代四 §1.3）：整条透传原生（原生返回优先），不再呼出
         if (DataDeadState.dead) {
@@ -891,6 +995,13 @@ class EdgeGestureHook(
         // 总开关门（设置页"启用超级侧边栏"）：关闭=整条透传原生（同数据源死亡语义），
         // 展示中的 fan 立即收起；重新打开即时恢复（SyncedPrefs 读=内存缓存命中）
         if (!moduleEnabled()) {
+            if (fanController.isShowing) fanController.dismiss(DismissCause.PREEMPTED)
+            resetGesture()
+            return false
+        }
+        // 系统表面闸（2026-12-06）：QS/通知栏/锁屏/bouncer 在上时整条透传原生。
+        // 放在 moduleEnabled 之后、一切状态机之前——与 :ui 条上通道的闸同语义。
+        if (systemSurfaceBlocked()) {
             if (fanController.isShowing) fanController.dismiss(DismissCause.PREEMPTED)
             resetGesture()
             return false
@@ -969,6 +1080,8 @@ class EdgeGestureHook(
                 // 触发区外：完全透传（原生返回正常走）；DOWN 全量记录（A2/A7/A8 数据源）
                 val inZone = isInTriggerZone(ev.rawX, ev.rawY, stub)
                 gestureInZone = inZone
+                // 触区内才有必要问状态（每次点屏幕都发广播太浪费）；400ms 节流
+                if (inZone) requestSurfaceState()
                 vlog("g#$gestureSeq DOWN raw=(${ev.rawX.toInt()},${ev.rawY.toInt()}) inZone=$inZone")
                 if (!inZone) {
                     // 区外才试底角（2026-10-16）：竖屏触发带 [H/3, 2H/3] 与角区带 [H−hot, H]
@@ -1093,6 +1206,12 @@ class EdgeGestureHook(
         val frozenSource = ForegroundSourceProbe.capture(HostPackages.HOME)
         val r = Runnable {
             pendingShow = null
+            // 二次判定（2026-12-06）：DOWN 时发起的状态查询此时早已回来——挡住
+            // "下拉面板后立刻侧滑"的窗口期（否则扇形先出来再被轮询收掉，闪一下）
+            if (systemSurfaceBlocked()) {
+                HLog.i(TAG, "g#$gestureSeq showFan aborted: system surface on top")
+                return@Runnable
+            }
             vlog("g#$gestureSeq showFan runnable: postLag=${android.os.SystemClock.uptimeMillis() - postAtMs}ms")
             fanController.show(ctx, anchorX, anchorY, source = frozenSource)
         }
@@ -1126,6 +1245,11 @@ class EdgeGestureHook(
         val r = Runnable {
             pendingShow = null
             vlog("c#$cornerSeq showFan(corner) runnable: postLag=${android.os.SystemClock.uptimeMillis() - postAtMs}ms")
+            // 二次判定（同边缘通道）：底角同样不许在系统表面上弹
+            if (systemSurfaceBlocked()) {
+                HLog.i(TAG, "c#$cornerSeq showFan(corner) aborted: system surface on top")
+                return@Runnable
+            }
             fanController.show(ctx, anchorX, anchorY, cornerAnchor = true, source = frozenSource)
         }
         pendingShow = r

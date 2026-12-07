@@ -139,10 +139,25 @@ private fun buildTileApps(context: Context, shortcuts: List<QsTileInfo>): List<Q
     val pkgs = LinkedHashSet<String>()
     tiles.forEach { pkgs.add(it.packageName) }
     shortcuts.forEach { pkgs.add(it.packageName) }
+    val pm = context.packageManager
+    /**
+     * 应用名兜底（2026-12-07，用户实测：支付宝列表里显示成 `com.eg.android.AlipayGphone`）。
+     *
+     * 根因：缓存 JSON / 桥应答里的动态条目**不带 `a`（appLabel）字段**，解析时
+     * `appLabel = optString("a").ifEmpty { pkg }` 就退化成了包名。
+     * 这里在展示层用 PackageManager 回填一次——按包名查应用标签，查不到再退回包名。
+     */
+    fun labelOf(pkg: String, current: String): String {
+        if (current.isNotBlank() && current != pkg) return current
+        return runCatching {
+            pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: current
+    }
     return pkgs.map { pkg ->
         val t = tiles.filter { it.packageName == pkg }
         val s = shortcuts.filter { it.packageName == pkg }
-        QsTileAppInfo(pkg, (t.firstOrNull() ?: s.first()).appLabel, t, s)
+        val raw = (t.firstOrNull() ?: s.first()).appLabel
+        QsTileAppInfo(pkg, labelOf(pkg, raw), t, s)
     }.sortedBy { it.appLabel.lowercase() }
 }
 

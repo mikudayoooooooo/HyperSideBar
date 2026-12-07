@@ -1,5 +1,8 @@
 package com.lsp.hypersidebar.ui.settings
 
+import com.lsp.hypersidebar.util.HLog
+import com.lsp.hypersidebar.util.PackageInference
+import android.widget.Toast
 import android.content.SharedPreferences
 import android.util.Log
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +62,8 @@ private const val TAG = "ShortcutSettings"
  */
 internal class ShortcutEditBar {
     var onSave: (() -> Unit)? = null
+    /** 离开草稿页时把**当前编辑内容**快照出去（2026-12-06）。 */
+    var onBackSnapshot: (() -> ShortcutAction)? = null
 }
 
 @Composable
@@ -108,6 +113,25 @@ internal fun ShortcutEditPage(
         splitTargetSpec(targetSpec, installedPkgs)
     }
 
+    // 包名自动推导（2026-12-07，用户要求不占按钮位）：Intent URI 变化后 debounce 一下，
+    // 只用「唯一确定」的结果回填空着的包名字段——已填的值一律不动（尊重用户输入），
+    // 多候选/无解静默跳过（写日志），绝不替用户猜。
+    LaunchedEffect(intentUri) {
+        val raw = intentUri.trim()
+        if (raw.isEmpty()) return@LaunchedEffect
+        delay(500)
+        if (packageName.isNotBlank()) return@LaunchedEffect
+        val result = withContext(Dispatchers.IO) {
+            runCatching { inferTargetPackage(context, raw) }.getOrNull()
+        }
+        if (result is PackageInference.Result.Unique && packageName.isBlank()) {
+            packageName = result.packageName
+            HLog.i(TAG, "auto package: ${result.packageName} (${result.source}) from intent uri")
+        } else if (result != null) {
+            HLog.i(TAG, "auto package skipped: $result")
+        }
+    }
+
     LaunchedEffect(testResult) {
         if (testResult != null) {
             delay(3000)
@@ -115,8 +139,14 @@ internal fun ShortcutEditPage(
         }
     }
 
-    // 顶栏 ✓ = 保存（内容与原底部保存按钮逐行一致）
-    fun saveAction() {
+    /**
+     * 把页面局部状态收成一条 ShortcutAction（2026-12-06）。
+     * 保存与"返回时快照"共用——否则从草稿页退回选择器再进来，用户改过的名称/参数会丢
+     * （局部 state 随页面销毁，草稿对象里还是旧值）。
+     *
+     * 注意：Kotlin 局部函数按声明顺序可见，本函数必须排在 [saveAction] 之前。
+     */
+    fun snapshot(): ShortcutAction {
         val updated = shortcut.copy(
             label = label.ifEmpty { context.getString(R.string.shortcut_unnamed) },
             packageName = when (shortcut.kind) {
@@ -146,7 +176,12 @@ internal fun ShortcutEditPage(
                 else -> shortcut.iconPackageName
             }
         )
-        onSave(updated)
+        return updated
+    }
+
+    // 顶栏 ✓ = 保存（内容与原底部保存按钮逐行一致）
+    fun saveAction() {
+        onSave(snapshot())
     }
 
     /** 试启动：草稿页与 sheet 内嵌表单共用。 */
@@ -197,8 +232,16 @@ internal fun ShortcutEditPage(
     }
 
     if (bar != null) {
-        SideEffect { bar.onSave = { saveAction() } }
-        DisposableEffect(Unit) { onDispose { bar.onSave = null } }
+        SideEffect {
+            bar.onSave = { saveAction() }
+            bar.onBackSnapshot = { snapshot() }
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                bar.onSave = null
+                bar.onBackSnapshot = null
+            }
+        }
     }
 
     LazyColumn(
@@ -305,9 +348,21 @@ internal fun ShortcutEditPage(
                             )
                         }
                         ShortcutKind.SHORTCUT_ID -> {
-                            // 动态/固定快捷方式：目标 intent 非桌面不可见，只读展示 id
-                            Text(text = stringResource(R.string.shortcut_package_optional), style = MiuixTheme.textStyles.body1)
-                            Spacer(Modifier.height(8.dp))
+                            // 动态/固定快捷方式：目标 intent 非桌面不可见，只读展示**键值对**。
+                            // 原实现只有一行：标签写"包名（可选）"、值却是 shortcutId ⇒ 用户
+                            // 无法核对"这个 ID 属于哪个包"（issue #20 的作者就一度误以为是包名填错）。
+                            Text(text = stringResource(R.string.shortcut_package_label), style = MiuixTheme.textStyles.body1)
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = shortcut.packageName
+                                    ?: shortcut.iconPackageName
+                                    ?: "?",
+                                color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                                style = MiuixTheme.textStyles.footnote1
+                            )
+                            Spacer(Modifier.height(12.dp))
+                            Text(text = stringResource(R.string.shortcut_id_label), style = MiuixTheme.textStyles.body1)
+                            Spacer(Modifier.height(4.dp))
                             Text(
                                 text = shortcut.shortcutId ?: "?",
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
@@ -482,5 +537,33 @@ private fun ActionExtrasFields(
         value = extras,
         onValueChange = onExtrasChange,
         label = stringResource(R.string.shortcut_service_extras_hint)
+    )
+}
+
+
+/**
+ * 从 Intent URI 推导目标包名（2026-12-07）。
+ *
+ * 解析复用 [IntentUriSpec] 的形态规范化，与启动路径同源；候选来自
+ * `queryIntentActivities`，最终判定交给纯逻辑 [PackageInference]。
+ */
+private fun inferTargetPackage(context: android.content.Context, raw: String): PackageInference.Result {
+    val normalized = com.lsp.hypersidebar.util.IntentUriSpec.toIntentUriScheme(raw)
+    val intent = if (normalized != null) {
+        android.content.Intent.parseUri(normalized, android.content.Intent.URI_INTENT_SCHEME)
+            .also { it.removeCategory(android.content.Intent.CATEGORY_BROWSABLE) }
+    } else {
+        android.content.Intent(
+            android.content.Intent.ACTION_VIEW, android.net.Uri.parse(raw)
+        )
+    }
+    val resolved = runCatching {
+        context.packageManager.queryIntentActivities(intent, 0)
+            .mapNotNull { it.activityInfo?.packageName }
+    }.getOrDefault(emptyList())
+    return PackageInference.decide(
+        componentPkg = intent.component?.packageName,
+        intentPkg = intent.`package`,
+        resolved = resolved
     )
 }

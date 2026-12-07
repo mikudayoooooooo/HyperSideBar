@@ -170,6 +170,7 @@ class ComposeFanHost(
         buildComposition()
         built = true
         val wrapper = wrapperView ?: return
+        resetWindowVisibility()
         if (wrapper.isAttachedToWindow) detachWindow()
         attachGen++
         val params = buildWindowParams().apply {
@@ -314,6 +315,7 @@ class ComposeFanHost(
         try {
             // 防御：池化后理论上 dismiss 必摘窗口，但 compose 内部 onDismiss 等路径
             // 若留下挂载态，重复 addView/setContentView 会直接抛——先收敛到摘除态
+            resetWindowVisibility()   // hideForLaunch 留下的 INVISIBLE 必须在这里还原
             if (wrapper.isAttachedToWindow) detachWindow()
             detachRetries = 0
             val tAddMs = SystemClock.elapsedRealtime()
@@ -788,6 +790,28 @@ class ComposeFanHost(
         }.onFailure { HLog.w(TAG, "forceWindowTransparent failed: ${it.message}") }
     }
 
+    /**
+     * 启动前视觉摘除（2026-12-06 用户实测：扇形被截进「超级小爱」的识屏截图）。
+     *
+     * 只置 NOT_TOUCHABLE 不够——收拢动画还要画 ~150ms，目标首帧截屏正好把它拍进去。
+     * 这里直接把窗口 α=0 + INVISIBLE，并**等下一帧**再回调启动，保证目标起来时扇窗已不可见。
+     *
+     * 不用 FLAG_SECURE：那会让扇窗区域在截图里变成黑块，同样污染识屏输入。
+     */
+    fun hideForLaunch(onHidden: () -> Unit) {
+        val wv = wrapperView
+        if (wv == null || !wv.isAttachedToWindow) {
+            onHidden()
+            return
+        }
+        forceWindowTransparent()
+        runCatching { wv.visibility = android.view.View.INVISIBLE }
+            .onFailure { HLog.w(TAG, "hideForLaunch: visibility failed: ${it.message}") }
+        // 证据行：与随后 launch 的日志顺序配对，验证"先不可见、后启动"（真机截图取证用）
+        HLog.i(TAG, "hideForLaunch: window hidden (alpha=0, INVISIBLE), launch deferred 1 frame")
+        wv.post { onHidden() }
+    }
+
     fun dismiss() {
         val wv = wrapperView
         // 无内容可收拢（未挂载/几何未出）或未构建：维持旧瞬时语义，直接摘
@@ -837,6 +861,18 @@ class ComposeFanHost(
             params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             windowManager?.updateViewLayout(wrapperView, params)
         }.onFailure { HLog.w(TAG, "setNotTouchable failed: ${it.message}") }
+    }
+
+    /**
+     * 复位池化视图的可见性（2026-12-06）。
+     *
+     * [hideForLaunch] 为了让截屏拍不到扇形，会把 wrapper 置 `INVISIBLE`；池化复用的前提是
+     * 同一个 View 跨呼出存活 ⇒ 下次 [show] 若不还原，窗口虽然挂上了、画面却是不可见的
+     * （真机表现为"第二次呼不出来"，日志里 show 一切正常）。两个 attach 点都必须调。
+     */
+    private fun resetWindowVisibility() {
+        runCatching { wrapperView?.visibility = android.view.View.VISIBLE }
+            .onFailure { HLog.w(TAG, "resetWindowVisibility failed: ${it.message}") }
     }
 
     /** 全量销毁（弃池时）：controller 在 show 失败后调用，host 不得再复用。 */
@@ -943,7 +979,11 @@ class ComposeFanHost(
         val children = groupApp.group
         if (children.isNullOrEmpty()) return
         val density = context.resources.displayMetrics.density
-        val p = GroupPopupLayout.compute(geometry, groupIndex, children.size, density)
+        val p = GroupPopupLayout.compute(
+            geometry, groupIndex, children.size, density,
+            // 手势锚点：决定弹层朝远离手的一侧展开（2026-12-07）
+            anchorX = geometry.anchor.x
+        )
         popupGroupIndex = groupIndex
         popupState.value = GroupPopupUi(popup = p, children = children, selectedIndex = -1)
         HLog.i(

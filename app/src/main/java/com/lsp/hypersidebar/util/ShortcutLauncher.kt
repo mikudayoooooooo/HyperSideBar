@@ -725,7 +725,13 @@ object ShortcutLauncher {
      * `am start-shortcut` 子命令不存在（实测 Unknown command），必须走反查。
      */
     private fun launchShortcutIdViaRoot(pkg: String, sid: String): LaunchResult {
-        // ① 反查：结果在 stdout（launchViaRoot 只读 stderr 的模式不适用），先读流再 waitFor
+        // ① XML 主路径（2026-12-06，issue #20）：shortcuts.xml 保留 extras 真实类型
+        //（支付宝 KEY_APP_ID 是 <string>、微信 type 是 <int>），读出来直接构造 Intent，不做猜测。
+        val xmlEntry = runCatching { ShortcutXmlSource.find(pkg, sid) }.getOrNull()
+        if (xmlEntry != null) return launchShortcutEntryViaRoot(xmlEntry)
+        HLog.w(TAG, "shortcut root fallback: XML miss for $pkg/$sid ⇒ 回退 dump（类型未知）")
+
+        // ② 回退：dump 反查（结果在 stdout；launchViaRoot 只读 stderr 的模式不适用）
         val lookupCmd = listOf(
             "su", "-c",
             listOf("/system/bin/cmd", "shortcut", "get-shortcuts", pkg)
@@ -803,15 +809,81 @@ object ShortcutLauncher {
                 }
             }
         }
+        return execAmStart(amArgs)
+    }
+
+    /**
+     * 用 XML 条目启动（类型来自 XML，**零猜测**）。
+     *
+     * `intent-base` 形如 `#Intent;component=…;end`，直接交给 `Intent.parseUri(…, URI_INTENT_SCHEME)`；
+     * XML 的 `<extras>` 按其标签类型写回 Bundle（`<string>/<int>/<long>/<boolean>/<float>`），
+     * 再复用 [intentToAmArgs] 生成 `am` 参数——该函数本来就按真实类型出 `--es/--ei/--ez/--el`。
+     * 这样"支付宝 String 被发成 int"这类类型失真在链路上不可能再出现。
+     */
+    private fun launchShortcutEntryViaRoot(e: ShortcutXmlCatalog.Entry): LaunchResult {
+        // `intent-base` 在 XML 里是 `#Intent;…;end`（没有 `intent:` 前缀）。
+        // `Intent.parseUri(…, URI_INTENT_SCHEME)` 只认带前缀的完整 URI 形态——
+        // 直接喂 `#Intent;` 会静默解析成空 Intent（无 action/component），
+        // 于是 am 用默认 ACTION_VIEW 起了一个隐式 Intent ⇒ 弹出"打开方式"选择器。
+        // 真机 2026-12-06 实锤：修这里之前日志是 `am start -a VIEW --es …`（无 -n）。
+        val raw = e.intentBase
+        val uri = if (raw.startsWith("intent:")) raw else "intent:$raw"
+        val intent = runCatching {
+            Intent.parseUri(uri, Intent.URI_INTENT_SCHEME)
+        }.getOrNull()
+        if (intent == null) {
+            HLog.w(TAG, "xml entry sid=${e.shortcutId}: intent-base unparsable: ${e.intentBase.take(120)}")
+            return LaunchResult.Failure(FailureReason.INTENT_PARSE_ERROR, "intent-base unparsable")
+        }
+        // 兜底防线：解析不出 action 也解析不出 component ⇒ 发出去只会得到选择器/无目标，
+        // 直接判失败（绝不让 am 用默认 VIEW 猜一个目标）。
+        if (intent.action == null && intent.component == null) {
+            HLog.w(TAG, "xml entry sid=${e.shortcutId}: parsed intent has no action/component")
+            return LaunchResult.Failure(
+                FailureReason.INTENT_PARSE_ERROR,
+                "intent-base missing action/component"
+            )
+        }
+        // 诊断（2026-12-06）：`am` 命令里出现默认 VIEW + 无 -n 时，先看这三段就能定位
+        HLog.i(
+            TAG,
+            "xml parse: raw=[${e.intentBase.take(120)}] " +
+                "act=${intent.action} cmp=${intent.component} data=${intent.data}"
+        )
+        // XML extras 是快捷方式的权威载荷：同名时覆盖 intent-base 里解析出来的值
+        e.extras.forEach { x ->
+            when (x.type) {
+                ShortcutXmlCatalog.ExtraType.STRING -> intent.putExtra(x.name, x.value)
+                ShortcutXmlCatalog.ExtraType.INT ->
+                    x.value.toIntOrNull()?.let { intent.putExtra(x.name, it) }
+                ShortcutXmlCatalog.ExtraType.LONG ->
+                    x.value.toLongOrNull()?.let { intent.putExtra(x.name, it) }
+                ShortcutXmlCatalog.ExtraType.BOOLEAN ->
+                    x.value.toBooleanStrictOrNull()?.let { intent.putExtra(x.name, it) }
+                ShortcutXmlCatalog.ExtraType.FLOAT ->
+                    x.value.toFloatOrNull()?.let { intent.putExtra(x.name, it) }
+            }
+        }
+        val amArgs = intentToAmArgs(intent)
+        HLog.i(
+            TAG,
+            "xml launch: pkg=${e.packageName} sid=${e.shortcutId} label=${e.label} " +
+                "extras=${e.extras.joinToString(",") { "${it.name}:${it.type}" }}"
+        )
+        return execAmStart(amArgs)
+    }
+
+    /**
+     * 执行 `am start` 并判定结果。
+     *
+     * 判据沿用 2026-10-05 实锤：exit=0 **且** stderr/stdout 不含 Error 才算成功；
+     * `brought to the front` warning 属成功（目标已在栈内）。exit=0 本身不可信
+     * （字符串/类型不匹配时 activity 静默 finish，am 照样打 Starting）。
+     */
+    private fun execAmStart(amArgs: List<String>): LaunchResult {
         val execCmd = listOf("su", "-c", amArgs.joinToString(" ") { shellQuote(it) })
         HLog.i(TAG, "shortcut root fallback: am start cmd=${amArgs.joinToString(" ")}")
-
-        // ④ 执行：exit=0 且 stderr/stdout 无 Error ⇒ Success；"brought to the front"
-        // warning 是成功（目标已在栈内时实测出现此 warning 而目标页已打开），勿按失败
-        // 处理。stdout 首行（Starting: Intent ...）留痕——exit=0 不代表目标真显示
-        // （WX_SHORTCUT 字符串 extras 假回执实锤：Starting 照打、activity 静默 finish）
         return try {
-            // B4：统一 helper（先读流后 waitFor + 超时）
             val result = runSuCapture(execCmd)
             val stdout = result.stdout.trim()
             val stderr = result.stderr.trim()
@@ -1020,9 +1092,11 @@ object ShortcutLauncher {
         }
 
         return try {
-            // 使用 URI_INTENT_SCHEME 解析（不支持 intent:// 以外的 scheme 时走 VIEW）
-            val intent = if (uriStr.startsWith("intent://") || uriStr.startsWith("#Intent")) {
-                val parsed = Intent.parseUri(uriStr, Intent.URI_INTENT_SCHEME)
+            // 形态规范化（2026-12-06）：`intent:#Intent;…` / 裸 `#Intent;…` 都要补成
+            // `intent:` 前缀再解析，否则会掉进下面的 ACTION_VIEW 分支被当成网址打开。
+            val intentScheme = com.lsp.hypersidebar.util.IntentUriSpec.toIntentUriScheme(uriStr)
+            val intent = if (intentScheme != null) {
+                val parsed = Intent.parseUri(intentScheme, Intent.URI_INTENT_SCHEME)
                 // parseUri(URI_INTENT_SCHEME) 会自动追加 CATEGORY_BROWSABLE（浏览器链接语义），
                 // 导致只声明 DEFAULT 的目标（如微信快捷动作派发 Activity）resolveActivity 必然
                 // 落空——剥离该类别使解析行为与 am start 一致（2026-08-31 微信快捷方式实测定位）
@@ -1031,6 +1105,18 @@ object ShortcutLauncher {
             } else {
                 // 普通 URI (如 weixin://, alipays://) 走 ACTION_VIEW
                 Intent(Intent.ACTION_VIEW, Uri.parse(uriStr))
+            }
+
+            // 解析出来没有 action/component/data ⇒ 发出去只会得到默认 VIEW，
+            // 直接判失败（判据与 XML 启动路径一致，绝不让系统去猜目标）
+            if (!com.lsp.hypersidebar.util.IntentUriSpec.hasTarget(
+                    intent.action, intent.component?.flattenToShortString(), intent.dataString
+                )
+            ) {
+                return BuildIntentResult.Failure(
+                    FailureReason.INTENT_PARSE_ERROR,
+                    "intent uri has no action/component/data"
+                )
             }
 
             // 安全清洗：剥离危险字段

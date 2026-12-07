@@ -43,7 +43,12 @@ internal object GroupPopupLayout {
         geometry: FanGeometry,
         groupIndex: Int,
         childCount: Int,
-        density: Float
+        density: Float,
+        /**
+         * 手势按下点（窗口本地 px）——决定弹层朝哪一侧展开，见下方"镜像对称"注释。
+         * null = 未知，退回旧的"组图标相对屏幕中线"规则（旧行为，保留给测试/降级路径）。
+         */
+        anchorX: Float? = null,
     ): GroupPopup {
         val q = geometry.quickIconSize * density
         val icon = q * LayoutDefaults.GROUP_POPUP_ICON_SCALE
@@ -65,13 +70,16 @@ internal object GroupPopupLayout {
         val winH = geometry.windowSize.height.toFloat()
         val y = (groupCy - anchorOffset).coerceIn(0f, (winH - h).coerceAtLeast(0f))
 
-        // 横向：**镜像对称**（2026-11-01 用户："位置应做成对称的，避免被手指挡住"）——
-        // 组图标在屏幕左半边 ⇒ 弹层向右展开；在右半边 ⇒ 向左展开（左缘 = 组图标中心 −
-        // 偏移 − 宽）。两个方向的让开量相同（ALIGN_OFFSET_RATIO×图标），左右手感一致，
-        // 且永远朝"离手指/手掌更远的一侧"长，不会被手挡住。
+        // 横向：**镜像对称**（2026-11-01 用户："位置应做成对称的，避免被手指挡住"）。
+        //
+        // 2026-12-07 修正（用户实测：组图标越过屏幕中线后名称跑到手指这一侧）：
+        // 方向要按**手势按下点**判，而不是组图标自己在中线哪边——fan 是从边缘呼出的，
+        // 手在左边缘时，即使组图标已越过中线，弹层仍应朝右（远离手）长。
+        // anchorX==null 时才退回旧的"组图标相对中线"规则。
+        val handX = anchorX ?: groupCx
         val maxX = (geometry.windowSize.width - w).coerceAtLeast(0f)
         val offset = ALIGN_OFFSET_RATIO * q
-        val toRight = groupCx < geometry.windowSize.width / 2f
+        val toRight = handX < geometry.windowSize.width / 2f
         val rawX = if (toRight) groupCx + offset else groupCx - offset - w
         val x = rawX.coerceIn(0f, maxX)
 

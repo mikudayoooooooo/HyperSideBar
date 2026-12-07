@@ -979,7 +979,11 @@ class ComposeFanHost(
         val children = groupApp.group
         if (children.isNullOrEmpty()) return
         val density = context.resources.displayMetrics.density
-        val p = GroupPopupLayout.compute(geometry, groupIndex, children.size, density)
+        val p = GroupPopupLayout.compute(
+            geometry, groupIndex, children.size, density,
+            // 手势锚点：决定弹层朝远离手的一侧展开（2026-12-07）
+            anchorX = geometry.anchor.x
+        )
         popupGroupIndex = groupIndex
         popupState.value = GroupPopupUi(popup = p, children = children, selectedIndex = -1)
         HLog.i(

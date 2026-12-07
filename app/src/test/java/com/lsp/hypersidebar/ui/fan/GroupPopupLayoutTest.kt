@@ -66,6 +66,40 @@ class GroupPopupLayoutTest {
     }
 
     @Test
+    fun `hand on the left edge keeps popup to the right even past the screen middle`() {
+        // 2026-12-07 用户实测：组图标越过中线后，名称仍跑到手指这一侧被挡住。
+        // 方向必须按手的位置判：手在左边缘（x≈0）⇒ 即便组图标在右半边，弹层也朝右展开。
+        val g = geom(quickApps = 6)
+        val q = g.quickIconSize * density
+        val step = q * (1f + QUICK_BAR_GAP_RATIO)
+        fun centerX(i: Int) = g.quickBarX + 0.5f * q + i * step + 0.5f * q
+        val rightIdx = (0 until 6).first { centerX(it) > g.windowSize.width / 2f }
+
+        val p = GroupPopupLayout.compute(g, rightIdx, 3, density, anchorX = 0f)
+        assertTrue("左手呼出：弹层必须在组图标右侧（远离手）", p.onRight)
+        assertEquals(
+            centerX(rightIdx) + GroupPopupLayout.ALIGN_OFFSET_RATIO * q,
+            p.x,
+            0.01f
+        )
+    }
+
+    @Test
+    fun `hand on the right edge mirrors popup to the left`() {
+        val g = geom(quickApps = 6)
+        val q = g.quickIconSize * density
+        val step = q * (1f + QUICK_BAR_GAP_RATIO)
+        fun centerX(i: Int) = g.quickBarX + 0.5f * q + i * step + 0.5f * q
+        // 左手侧那半个屏的组：手在右边缘时也要朝左长
+        val leftIdx = (0 until 6).last { centerX(it) < g.windowSize.width / 2f }
+        val p = GroupPopupLayout.compute(
+            g, leftIdx, 3, density, anchorX = g.windowSize.width.toFloat()
+        )
+        assertFalse("右手呼出：弹层必须向左（远离手）", p.onRight)
+        assertTrue("镜像后不得越出屏幕", p.x >= 0f)
+    }
+
+    @Test
     fun `single child uses itself as the anchor row`() {
         val p = GroupPopupLayout.compute(geom(quickApps = 3), 0, 1, density)
         assertEquals(0, p.anchorRow)

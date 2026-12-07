@@ -1092,9 +1092,11 @@ object ShortcutLauncher {
         }
 
         return try {
-            // 使用 URI_INTENT_SCHEME 解析（不支持 intent:// 以外的 scheme 时走 VIEW）
-            val intent = if (uriStr.startsWith("intent://") || uriStr.startsWith("#Intent")) {
-                val parsed = Intent.parseUri(uriStr, Intent.URI_INTENT_SCHEME)
+            // 形态规范化（2026-12-06）：`intent:#Intent;…` / 裸 `#Intent;…` 都要补成
+            // `intent:` 前缀再解析，否则会掉进下面的 ACTION_VIEW 分支被当成网址打开。
+            val intentScheme = com.lsp.hypersidebar.util.IntentUriSpec.toIntentUriScheme(uriStr)
+            val intent = if (intentScheme != null) {
+                val parsed = Intent.parseUri(intentScheme, Intent.URI_INTENT_SCHEME)
                 // parseUri(URI_INTENT_SCHEME) 会自动追加 CATEGORY_BROWSABLE（浏览器链接语义），
                 // 导致只声明 DEFAULT 的目标（如微信快捷动作派发 Activity）resolveActivity 必然
                 // 落空——剥离该类别使解析行为与 am start 一致（2026-08-31 微信快捷方式实测定位）
@@ -1103,6 +1105,18 @@ object ShortcutLauncher {
             } else {
                 // 普通 URI (如 weixin://, alipays://) 走 ACTION_VIEW
                 Intent(Intent.ACTION_VIEW, Uri.parse(uriStr))
+            }
+
+            // 解析出来没有 action/component/data ⇒ 发出去只会得到默认 VIEW，
+            // 直接判失败（判据与 XML 启动路径一致，绝不让系统去猜目标）
+            if (!com.lsp.hypersidebar.util.IntentUriSpec.hasTarget(
+                    intent.action, intent.component?.flattenToShortString(), intent.dataString
+                )
+            ) {
+                return BuildIntentResult.Failure(
+                    FailureReason.INTENT_PARSE_ERROR,
+                    "intent uri has no action/component/data"
+                )
             }
 
             // 安全清洗：剥离危险字段

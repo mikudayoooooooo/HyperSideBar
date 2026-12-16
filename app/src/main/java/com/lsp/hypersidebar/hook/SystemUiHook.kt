@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -19,6 +20,7 @@ import io.github.kyuubiran.ezxhelper.xposed.dsl.HookFactory.`-Static`.createAfte
 import io.github.kyuubiran.ezxhelper.xposed.dsl.HookFactory.`-Static`.createAfterHooks
 import com.lsp.hypersidebar.util.HLog
 import com.lsp.hypersidebar.util.LogDumpBridge
+import com.lsp.hypersidebar.util.QsTileSpecs
 
 /**
  * SystemUI 进程 hook（批次 3，2026-09-05 定稿）：QS 磁贴数据层直点桥。
@@ -61,6 +63,14 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
      */
     @Volatile private var clickReceiver: BroadcastReceiver? = null
     @Volatile private var clickCtx: Context? = null
+
+    /**
+     * 下拉菜单栏磁贴清单接收器（2026-12-15）：模块 App 读不到 sysui_qs_tiles（targetSdk
+     * 限制），清单改由 SystemUI 进程读出后经 resultExtras 回带。
+     * 与 [clickReceiver] 同款生命周期（宿主 AMS 持有 ⇒ 必须进 [releaseForReload]）。
+     */
+    @Volatile private var qsListReceiver: BroadcastReceiver? = null
+    @Volatile private var qsListCtx: Context? = null
 
     /**
      * 触发链取证探针接收器（2026-11-26，issue #18）：只应答、不执行动作，回带 spy 的
@@ -248,10 +258,11 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
                             HLog.w(TAG, "qs tile click rejected: bad token")
                             return
                         }
-                        val cn = intent.getStringExtra(PrefKeys.QS_TILE_CLICK_EXTRA)
-                            ?.let { ComponentName.unflattenFromString(it) } ?: return
+                        // 2026-12-15：目标串两种形态——组件 "pkg/cls" 或下拉菜单栏内建磁贴的
+                        // 裸 spec（如 "flashlight"）。解析在 resolveAndClickTarget 里分流。
+                        val target = intent.getStringExtra(PrefKeys.QS_TILE_CLICK_EXTRA) ?: return
                         val prebind = intent.getBooleanExtra(PrefKeys.QS_TILE_PREBIND_EXTRA, false)
-                        if (isOrderedBroadcast) resultCode = resolveAndClick(c, cn, prebind)
+                        if (isOrderedBroadcast) resultCode = resolveAndClickTarget(c, target, prebind)
                     }
                 }
                 ctx.registerReceiver(
@@ -264,6 +275,38 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
             }.onFailure {
                 HLog.w(TAG, "qs tile click receiver register failed: ${it.message}")
                 clickCtx = null
+            }
+        }
+        // 下拉菜单栏磁贴清单接收器（2026-12-15）：严格令牌校验；回带 resultExtras JSON
+        if (qsListReceiver == null) {
+            qsListCtx = ctx
+            runCatching {
+                val recv = object : BroadcastReceiver() {
+                    override fun onReceive(c: Context, intent: Intent) {
+                        val expected = RelayToken.read(prefs)
+                        val got = intent.getStringExtra(PrefKeys.RELAY_LAUNCH_EXTRA_TOKEN)
+                        if (expected.isNullOrEmpty() || got != expected) {
+                            HLog.w(TAG, "qs tile list rejected: bad token")
+                            return
+                        }
+                        if (!isOrderedBroadcast) return
+                        val pending = goAsync()
+                        runCatching { respondPanelTiles(c, pending) }.onFailure {
+                            HLog.w(TAG, "qs tile list failed: ${it.message}")
+                            pending.finish()
+                        }
+                    }
+                }
+                ctx.registerReceiver(
+                    recv,
+                    IntentFilter(PrefKeys.QS_TILE_LIST_ACTION),
+                    Context.RECEIVER_EXPORTED
+                )
+                qsListReceiver = recv
+                HLog.i(TAG, "qs tile list receiver registered (via $via)")
+            }.onFailure {
+                HLog.w(TAG, "qs tile list receiver register failed: ${it.message}")
+                qsListCtx = null
             }
         }
         runCatching {
@@ -351,6 +394,14 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
         }.onFailure { HLog.w(TAG, "click receiver unregister failed: ${it.message}") }
         clickReceiver = null
         clickCtx = null
+        // 下拉菜单栏磁贴清单接收器（同上：AMS 持有，必须注销）
+        runCatching {
+            val r = qsListReceiver
+            val c = qsListCtx
+            if (r != null && c != null) c.unregisterReceiver(r)
+        }.onFailure { HLog.w(TAG, "qs list receiver unregister failed: ${it.message}") }
+        qsListReceiver = null
+        qsListCtx = null
         // 触发链取证探针（同款：AMS 持有 → 不注销则旧代 classloader 回收不了；
         // 新代再注册会出现两份应答，resultExtras 谁后到谁赢 = 读数不确定）
         runCatching {
@@ -486,8 +537,6 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
         }
         return runCatching {
             val cl = adapter.javaClass.classLoader
-            val interactor = readField(adapter, "interactor")
-                ?: error("interactor field is null")
             val toSpec = cl.loadClass(CUSTOM_TILE_CLASS)
                 .methods.firstOrNull { it.name == "toSpec" && it.parameterCount == 1 }
                 ?: run {
@@ -495,6 +544,35 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
                     return@runCatching 0
                 }
             val spec = toSpec.invoke(null, cn) as? String ?: return@runCatching 0
+            clickTileBySpec(adapter, spec, prebind)
+        }.getOrElse {
+            HLog.w(TAG, "clickTile failed: ${it.message}")
+            0
+        }
+    }
+
+    /**
+     * 点击目标分发（2026-12-15）：组件串 `"pkg/cls"` 走 [resolveAndClick]；
+     * 其余——`custom(...)` 完整 spec 或内建裸 spec（如 `flashlight`）——直接按 spec 定位/创建。
+     * 下拉菜单栏内建磁贴没有组件名，只能走后者（root 的 `click-tile` 只吃组件）。
+     */
+    private fun resolveAndClickTarget(context: Context, target: String, prebind: Boolean): Int {
+        val isComponent = !target.startsWith("custom(") && target.contains('/')
+        if (!isComponent) {
+            val adapter = obtainAdapter(context) ?: run {
+                HLog.w(TAG, "clickTile: adapter unavailable (not stashed and could not obtain one)")
+                return 0
+            }
+            return clickTileBySpec(adapter, target, prebind)
+        }
+        val cn = ComponentName.unflattenFromString(target) ?: return 0
+        return resolveAndClick(context, cn, prebind)
+    }
+
+    /** 按 spec 定位/创建并点击磁贴（原 [resolveAndClick] 主体，2026-12-15 抽出以支持裸 spec）。 */
+    private fun clickTileBySpec(adapter: Any, spec: String, prebind: Boolean): Int {
+        return runCatching {
+            val interactor = runCatching { readField(adapter, "interactor") }.getOrNull()
 
             // P0-2：磁贴定位。**旧路径一律优先**（OS3/OS4 行为零变化），
             // 逐档回落到本 ROM 真正存在的那条（见 findPinnedTile 的 ROM 矩阵）。
@@ -627,14 +705,26 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
             }
 
             if (isPinned) {
-                // 固定磁贴：click(null) 实证路径（handleClick 全链路含 ext 联动）
-                scheduleClick(lifecycle) {
-                    runCatching {
-                        tile.javaClass.methods
-                            .firstOrNull { it.name == "click" && it.parameterCount == 1 }
-                            ?.let { it.invoke(tile, null) }
-                        HLog.i(TAG, "clickTile: clicked $spec")
-                    }.onFailure { HLog.w(TAG, "click failed: ${it.message}") }
+                // 固定磁贴：click(null) 实证路径（handleClick 全链路含 ext 联动）。
+                // 内建 QSTileImpl 的 handleClick 按 mState 取反（手电筒/静音等）：面板关着时
+                // 不 listening ⇒ State 停留在旧值，第二次点击仍按"关→开"处理（只能开不能关）。
+                // 点击前先 refreshState()（投递到 tile Handler 队列），稍后再 click 读最新 State。
+                val isBuiltIn = runCatching { readField(tile, "mServiceManager") }.getOrNull() == null
+                val clickNow = {
+                    scheduleClick(lifecycle) {
+                        runCatching {
+                            tile.javaClass.methods
+                                .firstOrNull { it.name == "click" && it.parameterCount == 1 }
+                                ?.let { it.invoke(tile, null) }
+                            HLog.i(TAG, "clickTile: clicked $spec")
+                        }.onFailure { HLog.w(TAG, "click failed: ${it.message}") }
+                    }
+                }
+                if (isBuiltIn) {
+                    requestTileRefresh(tile)
+                    clickHandler.postDelayed(clickNow, TILE_REFRESH_WAIT_MS)
+                } else {
+                    clickNow()
                 }
                 HLog.i(TAG, "clickTile: primed bind+listening, clicked $spec")
             } else {
@@ -724,9 +814,10 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
      * 此时不能谎报 pinned —— `createTile` 现场创建的实例走 `click(null)` 实测无效
      * （21:45 对照实验），必须落进 `addWindowToken` + `mService.onClick` 投递路径。
      */
-    private fun findPinnedTile(adapter: Any, interactor: Any, spec: String): Any? {
+    private fun findPinnedTile(adapter: Any, interactor: Any?, spec: String): Any? {
         // ① OS3/OS4：interactor.getCurrentQSTiles() 直接给实例列表（旧路径）
-        tilesOf(interactor, GET_CURRENT_QS_TILES)?.firstOrNull { tileSpecOf(it) == spec }
+        interactor?.let { tilesOf(it, GET_CURRENT_QS_TILES) }
+            ?.firstOrNull { tileSpecOf(it) == spec }
             ?.let { return it }
         // ② 通用：adapter.getTiles()（OS2 A14/A15 都靠这条；OS3/OS4 也有）
         tilesOf(adapter, "getTiles")?.firstOrNull { tileSpecOf(it) == spec }?.let { return it }
@@ -762,10 +853,10 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
      * `interactor.getCurrentTilesSpecs()` → **`adapter.getSpecs()`**（merlin 上前者不存在）。
      * 失败返回空表 ⇒ 视作"未固定" ⇒ 走 createTile（与既有降级路径一致）。
      */
-    private fun currentTileSpecs(adapter: Any, interactor: Any): List<String> {
+    private fun currentTileSpecs(adapter: Any, interactor: Any?): List<String> {
         val fromInteractor = runCatching {
-            interactor.javaClass.methods
-                .firstOrNull { it.name == GET_CURRENT_TILES_SPECS && it.parameterCount == 0 }
+            interactor?.javaClass?.methods
+                ?.firstOrNull { it.name == GET_CURRENT_TILES_SPECS && it.parameterCount == 0 }
                 ?.invoke(interactor) as? List<*>
         }.getOrNull()?.filterIsInstance<String>()
         if (!fromInteractor.isNullOrEmpty()) return fromInteractor
@@ -790,6 +881,164 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
             ?.invoke(adapter, spec)
     }.getOrNull().also {
         if (it == null) HLog.i(TAG, "clickTile: getTile(spec) returned null, will createTile: $spec")
+    }
+
+    /**
+     * 下拉菜单栏磁贴清单（2026-12-15）：当前面板 spec 顺序 + 已实例化 QSTile 的标签与真实图标。
+     *
+     * 部分磁贴（蓝牙/静音/自动亮度…）未进入 listening 时 State.icon/label 为空：
+     * 对这类实例调一次 refreshState()（异步投递到 tile 自己的 Handler），
+     * [TILE_REFRESH_WAIT_MS] 后统一读 State 回包；不调用 createTile（避免触发 TileService 绑定）。
+     */
+    private fun respondPanelTiles(context: Context, pending: BroadcastReceiver.PendingResult) {
+        val adapter = obtainAdapter(context)
+        val interactor = adapter?.let { runCatching { readField(it, "interactor") }.getOrNull() }
+        val specs = adapter?.let { currentTileSpecs(it, interactor) }.orEmpty()
+        if (adapter == null || specs.isEmpty()) {
+            HLog.w(TAG, "qs tile list: adapter/specs unavailable")
+            pending.finish()
+            return
+        }
+        val tiles = HashMap<String, Any>()
+        fun collect(list: List<*>?) {
+            list?.forEach { t ->
+                if (t == null) return@forEach
+                val spec = tileSpecOf(t) ?: return@forEach
+                if (!tiles.containsKey(spec)) tiles[spec] = t
+            }
+        }
+        collect(interactor?.let { tilesOf(it, GET_CURRENT_QS_TILES) })
+        collect(tilesOf(adapter, "getTiles"))
+        val needRefresh = specs.any { spec ->
+            tiles[spec]?.let { !tileReadyForList(it) } == true
+        }
+        if (needRefresh) {
+            specs.forEach { spec ->
+                tiles[spec]?.let { if (!tileReadyForList(it)) requestTileRefresh(it) }
+            }
+        }
+        val finish = Runnable {
+            runCatching {
+                val json = buildPanelJson(context, specs, tiles)
+                if (json != null) {
+                    pending.setResultCode(PrefKeys.QS_TILE_LIST_CODE_OK)
+                    pending.setResultExtras(Bundle().apply {
+                        putString(PrefKeys.QS_TILE_LIST_EXTRA, json)
+                    })
+                }
+            }.onFailure { HLog.w(TAG, "qs tile list build failed: ${it.message}") }
+            pending.finish()
+        }
+        if (needRefresh) clickHandler.postDelayed(finish, TILE_REFRESH_WAIT_MS) else finish.run()
+    }
+
+    private fun buildPanelJson(context: Context, specs: List<String>, tiles: Map<String, Any>): String? {
+        val arr = org.json.JSONArray()
+        var labeled = 0
+        var iconed = 0
+        specs.forEach { spec ->
+            val tile = tiles[spec]
+            val label = tile?.let { tileLabelOf(it) }.orEmpty()
+            if (label.isNotBlank()) labeled++
+            val ob = org.json.JSONObject()
+                .put(QsTileSpecs.PANEL_JSON_SPEC, spec)
+                .put(QsTileSpecs.PANEL_JSON_LABEL, label)
+            val icon = tile?.let { tileIconBase64(it, context) }
+            if (icon != null) {
+                ob.put(QsTileSpecs.PANEL_JSON_ICON, icon)
+                iconed++
+            }
+            arr.put(ob)
+        }
+        HLog.i(TAG, "qs tile list: specs=${specs.size} labeled=$labeled icons=$iconed")
+        return if (arr.length() > 0) arr.toString() else null
+    }
+
+    private fun tileStateOf(tile: Any): Any? = runCatching {
+        tile.javaClass.methods
+            .firstOrNull { it.name == "getState" && it.parameterCount == 0 }
+            ?.invoke(tile)
+    }.getOrNull()
+
+    /** State 里标签与图标是否就绪（部分 tile 未 listening 时为空，需要 refreshState） */
+    private fun tileReadyForList(tile: Any): Boolean = runCatching {
+        val state = tileStateOf(tile) ?: return@runCatching false
+        val label = readField(state, "label")?.toString().orEmpty()
+        // 只认直接写好的 icon：iconSupplier 存在不代表能取到 drawable（避免误判已就绪跳过 refresh）
+        label.isNotBlank() && readField(state, "icon") != null
+    }.getOrDefault(false)
+
+    private fun requestTileRefresh(tile: Any) {
+        runCatching {
+            tile.javaClass.methods
+                .firstOrNull { it.name == "refreshState" && it.parameterCount == 0 }
+                ?.invoke(tile)
+        }.onFailure { HLog.w(TAG, "tile refresh request failed: ${it.message}") }
+    }
+
+    /** 取磁贴真实图标：getState().icon（或 iconSupplier.get()）→ getDrawable → 裁透明边 → PNG base64 */
+    private fun tileIconBase64(tile: Any, context: Context): String? = runCatching {
+        val state = tileStateOf(tile) ?: return@runCatching null
+        val icon = readField(state, "icon") ?: runCatching {
+            readField(state, "iconSupplier")?.let { sup ->
+                sup.javaClass.methods
+                    .firstOrNull { it.name == "get" && it.parameterCount == 0 }
+                    ?.invoke(sup)
+            }
+        }.getOrNull() ?: return@runCatching null
+        val drawable = icon.javaClass.methods
+            .firstOrNull { it.name == "getDrawable" && it.parameterCount == 1 }
+            ?.invoke(icon, context) as? android.graphics.drawable.Drawable
+            ?: return@runCatching null
+        val full = android.graphics.Bitmap.createBitmap(
+            ICON_PX, ICON_PX, android.graphics.Bitmap.Config.ARGB_8888
+        )
+        val canvas = android.graphics.Canvas(full)
+        drawable.setBounds(0, 0, ICON_PX, ICON_PX)
+        drawable.draw(canvas)
+        val cropped = cropTransparent(full)
+        val out = java.io.ByteArrayOutputStream()
+        cropped.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)
+        if (cropped !== full) cropped.recycle()
+        full.recycle()
+        android.util.Base64.encodeToString(out.toByteArray(), android.util.Base64.NO_WRAP)
+    }.getOrNull()
+
+    /** 裁掉图标四周透明留白（QS 图标资源自带 padding，不裁在列表里显得很小） */
+    private fun cropTransparent(src: android.graphics.Bitmap): android.graphics.Bitmap {
+        val w = src.width
+        val h = src.height
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                if ((pixels[row + x] ushr 24) > 8) {
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+            }
+        }
+        if (maxX < minX || maxY < minY) return src
+        val cw = maxX - minX + 1
+        val ch = maxY - minY + 1
+        if (cw == w && ch == h) return src
+        return android.graphics.Bitmap.createBitmap(src, minX, minY, cw, ch)
+    }
+
+    /** `getTileLabel()` → 文本；失败/空返回 null（内建 QSTile 与 CustomTile 都有该方法） */
+    private fun tileLabelOf(tile: Any?): String? = tile?.let {
+        runCatching {
+            it.javaClass.methods
+                .firstOrNull { m -> m.name == "getTileLabel" && m.parameterCount == 0 }
+                ?.invoke(it)?.toString()
+        }.getOrNull()
     }
 
     /** 字段直写（与 readField 同款容错），用于复位 TileServiceManager 绑定标志位 */
@@ -818,6 +1067,12 @@ class SystemUiHook(private val prefs: SharedPreferences) : BaseHook() {
         const val GET_CURRENT_TILES_SPECS = "getCurrentTilesSpecs"
 
         const val CUSTOM_TILE_CLASS = "com.android.systemui.qs.external.CustomTile"
+
+        /** 面板清单回带图标边长（px）：图标在列表里按 28dp 显示，96px 足够清晰 */
+        const val ICON_PX = 96
+
+        /** refreshState 后等 tile Handler 处理完再读 State 的延迟 */
+        const val TILE_REFRESH_WAIT_MS = 150L
 
         /** 投递后诊断延迟：等 bindService→onServiceConnected 冲刷完成后再查 pendingClick */
         const val DELIVERY_DIAG_DELAY_MS = 800L

@@ -301,6 +301,16 @@ object PrefKeys {
      *  豁免、不投递点击（fan 呼出时 FanPrewarmer 发出），点击本身仍由用户触发 */
     const val QS_TILE_PREBIND_EXTRA = "prebind"
 
+    // ===== 下拉菜单栏磁贴清单（2026-12-15，SystemUI 侧读取）=====
+    // 背景：模块 App（targetSdk 36）直接读 Settings.Secure 的 sysui_qs_tiles 被系统拒绝
+    // （真机实测 SecurityException：仅 targetSdk<=33 可读）⇒ 清单由 SystemUI 进程的
+    // 有序广播回带（令牌校验同点击桥），JSON 字段见 util/QsTileSpecs。
+    const val QS_TILE_LIST_ACTION = "com.lsp.hypersidebar.action.QS_TILE_LIST"
+    /** resultExtras 里的清单 JSON：`[{s:spec,l:label}]`（面板顺序） */
+    const val QS_TILE_LIST_EXTRA = "tiles"
+    /** 清单回执 resultCode：1=已回带 */
+    const val QS_TILE_LIST_CODE_OK = 1
+
     // ===== hook 状态探针（§2.5.4：设置页打开时有序 ping，hook 侧接收器回 resultCode） =====
     // 背景（1C 实测实锤）：hook 进程的 remotePrefs 只读（写抛 "Read only implementation"），
     // 熔断/降级状态经 prefs 回写设置页的旧通路是死路——改为接收器应答时直读进程内状态。

@@ -64,6 +64,8 @@ data class ShortcutAction(
     /** SERVICE 专用：String extras（`am --es k v`）——小爱识屏等靠 extras 区分功能 */
     val extras: Map<String, String> = emptyMap(),
     val iconPackageName: String? = null,
+    /** 随快捷方式保存的图标（base64 PNG，2026-12-16）：内建 QS 磁贴无应用包名，靠它显示真图标 */
+    val iconPng: String? = null,
     val shortcutId: String? = null,
     val order: Int = 0,
     val children: List<ShortcutAction>? = null
@@ -83,6 +85,7 @@ data class ShortcutAction(
             put("extras", JSONObject().apply { extras.forEach { (k, v) -> put(k, v) } })
         }
         putOpt("iconPackageName", iconPackageName)
+        putOpt("iconPng", iconPng)
         putOpt("shortcutId", shortcutId)
         put("order", order)
         children?.takeIf { it.isNotEmpty() }?.let { kids ->
@@ -110,6 +113,7 @@ data class ShortcutAction(
                 m
             } ?: emptyMap(),
             iconPackageName = json.optString("iconPackageName", "").ifEmpty { null },
+            iconPng = json.optString("iconPng", "").ifEmpty { null },
             shortcutId = json.optString("shortcutId", "").ifEmpty { null },
             order = json.optInt("order", 0),
             children = runCatching {
@@ -190,6 +194,61 @@ object ShortcutGroups {
     fun enabledChildren(group: ShortcutAction): List<ShortcutAction>? =
         if (group.kind != ShortcutKind.GROUP) null
         else group.children.orEmpty().filter { it.enabled }.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * 快捷方式"同一目标"判等（2026-12-15，去重闸）。
+ *
+ * "完全相同"按**功能目标**算，不比较 id/label/enabled/iconPackageName/order/source：
+ * - COMPONENT 与 ACTIVITY 都指向 activity（保存时字段已同构），合并为同一类目标；
+ * - SERVICE / QS_TILE 各自独立（启动路径不同）；QS_TILE 无包名时比较裸 spec；
+ * - INTENT_URI 比 URI + 包名；SHORTCUT_ID 比包名 + shortcutId；
+ * - 组件类名前导点按包名展开（与 ComponentName 语义一致）；
+ * - SERVICE/COMPONENT/ACTIVITY 的 action + extras 参与比较（小爱同一组件不同命令=不同快捷方式）；
+ * - GROUP 是容器、TOOLBOX 是内置项，均不参与判重；组的成员子项参与判重。
+ */
+object ShortcutDedup {
+
+    fun keyOf(action: ShortcutAction): String? {
+        val pkg = action.packageName?.trim().orEmpty()
+        fun cls(raw: String?): String {
+            val c = raw?.trim().orEmpty()
+            if (c.isEmpty()) return ""
+            return if (c.startsWith(".") && pkg.isNotEmpty()) pkg + c else c
+        }
+        fun extras(): String =
+            action.extras.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
+        return when (action.kind) {
+            ShortcutKind.COMPONENT, ShortcutKind.ACTIVITY -> {
+                val act = cls(action.activityName)
+                val action0 = action.action?.trim().orEmpty()
+                "activity|$pkg|$act|$action0|${extras()}"
+            }
+            ShortcutKind.SERVICE -> {
+                val svc = cls(action.serviceName)
+                val action0 = action.action?.trim().orEmpty()
+                "service|$pkg|$svc|$action0|${extras()}"
+            }
+            ShortcutKind.QS_TILE -> "qs_tile|$pkg|${cls(action.serviceName)}"
+            ShortcutKind.INTENT_URI -> "intent_uri|$pkg|${action.intentUri?.trim().orEmpty()}"
+            ShortcutKind.SHORTCUT_ID -> "shortcut_id|$pkg|${action.shortcutId?.trim().orEmpty()}"
+            ShortcutKind.GROUP, ShortcutKind.TOOLBOX -> null
+        }
+    }
+
+    /** 展平顶层 + 组成员（保持原列表序，仅用于判重）。 */
+    fun flatten(list: List<ShortcutAction>): List<ShortcutAction> =
+        list.flatMap { if (it.kind == ShortcutKind.GROUP) listOf(it) + it.children.orEmpty() else listOf(it) }
+
+    /** 在 [existing]（含组成员）里找与 [candidate] 同目标且 id 不同的条目；没有返回 null。 */
+    fun findDuplicate(
+        candidate: ShortcutAction,
+        existing: List<ShortcutAction>,
+        excludeId: String? = candidate.id
+    ): ShortcutAction? {
+        val key = keyOf(candidate) ?: return null
+        return flatten(existing).firstOrNull { it.id != excludeId && keyOf(it) == key }
+    }
 }
 
 /**
@@ -302,16 +361,18 @@ object ShortcutStore {
         }
     }
 
-    /** 添加裁决结果：要么带着（可能降级的）条目保存，要么因存储满被拒。 */
+    /** 添加裁决结果：要么带着（可能降级的）条目保存，要么因重复或存储满被拒。 */
     sealed interface AddDecision {
         /** [disabledByCap] = 因启用上限被降级为未启用（调用方据此提示用户）。 */
         data class Save(val item: ShortcutAction, val disabledByCap: Boolean) : AddDecision
+        data object RejectedDuplicate : AddDecision
         data object RejectedStorageFull : AddDecision
     }
 
     /**
-     * 添加前的容量裁决（纯函数，可 JVM 单测）：调用方在添加 sheet 保存时用它决定
-     * ①能不能存（存储上限）②要不要降级为未启用（启用上限）。
+     * 添加前的裁决（纯函数，可 JVM 单测）：调用方在添加 sheet 保存时用它决定
+     * ①是否与已有快捷方式同目标（去重闸，2026-12-15）②能不能存（存储上限）
+     * ③要不要降级为未启用（启用上限）。
      *
      * 背景：这条路径原先既不查 [ENABLED_CAP] 也不看 [addShortcut] 的返回值——用户
      * 填完一整轮表单后可能什么都没存下，或者产出第 6 个启用项。
@@ -319,8 +380,11 @@ object ShortcutStore {
     fun decideAdd(
         candidate: ShortcutAction,
         enabledCount: Int,
-        storageUnits: Int
+        storageUnits: Int,
+        existing: List<ShortcutAction> = emptyList()
     ): AddDecision = when {
+        ShortcutDedup.findDuplicate(candidate, existing) != null ->
+            AddDecision.RejectedDuplicate
         storageUnits >= MAX_STORED_SHORTCUTS -> AddDecision.RejectedStorageFull
         candidate.enabled && enabledCount >= ENABLED_CAP ->
             AddDecision.Save(candidate.copy(enabled = false), disabledByCap = true)
@@ -334,6 +398,12 @@ object ShortcutStore {
      */
     fun addShortcut(prefs: SharedPreferences, shortcut: ShortcutAction): Boolean {
         val current = loadUserShortcuts(prefs).toMutableList()
+        // 去重闸（2026-12-15，真机重复添加「静音」失手）：同目标条目只允许存在一个；
+        // UI 编辑页已提前拦截，这里是存储层兜底（含组成员）。
+        if (ShortcutDedup.findDuplicate(shortcut, current) != null) {
+            HLog.w(TAG, "addShortcut REFUSED: duplicate target kind=${shortcut.kind} label='${shortcut.label}'")
+            return false
+        }
         // 组经 GroupEditPage 建（占位算术在彼处校验）；此处防御：极端情况下
         // 直接 add 组也按 storageUnits 计
         if (ShortcutGroups.storageUnits(current) >= MAX_STORED_SHORTCUTS) return false
@@ -352,6 +422,11 @@ object ShortcutStore {
      */
     fun updateShortcut(prefs: SharedPreferences, updated: ShortcutAction): Boolean {
         val current = loadUserShortcuts(prefs).toMutableList()
+        // 去重闸（2026-12-15）：编辑不能把当前项改成与其它已有项（含组成员）同目标
+        if (ShortcutDedup.findDuplicate(updated, current, excludeId = updated.id) != null) {
+            HLog.w(TAG, "updateShortcut REFUSED: duplicate target kind=${updated.kind} label='${updated.label}'")
+            return false
+        }
         val idx = current.indexOfFirst { it.id == updated.id }
         if (idx >= 0) {
             current[idx] = updated

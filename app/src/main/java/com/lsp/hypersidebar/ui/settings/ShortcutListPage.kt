@@ -50,11 +50,15 @@ import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import com.lsp.hypersidebar.R
 import com.lsp.hypersidebar.util.HLog
+import com.lsp.hypersidebar.util.QsTileClickBridge
+import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.RemotePrefsBridge
 import com.lsp.hypersidebar.util.ShortcutAction
 import com.lsp.hypersidebar.util.ShortcutGroups
 import com.lsp.hypersidebar.util.ShortcutKind
 import com.lsp.hypersidebar.util.ShortcutStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.BasicComponentDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -117,11 +121,41 @@ internal fun ShortcutListPage(
     // 漏了这页就是 2026-11-22 的"调序后保存不上"：空壳上 saveUserShortcuts 撞防覆盖闸
     // 静默拒存。页内直读 bridge 的 Compose state，绑定完成强制重组切真源。
     val effectivePrefs = RemotePrefsBridge.prefs ?: prefs
+    val context = LocalContext.current
     // 内存工作列表（prefs 实例/revision 变化重建即重读）：写入时保持"已启用在前、未启用在后"的
     // 分区不变量（列表序=存储序；扇形端按启用序截断）。prefs 实例进 key：晚绑定后不得
     // 拿着本地空壳读出的旧列表往远端写（10-19 覆写事故同族）。
     var workingList by remember(effectivePrefs, revision) {
         mutableStateOf(ShortcutStore.loadUserShortcuts(effectivePrefs))
+    }
+    // 存量内建磁贴快捷方式（旧版保存时未随存图标）→ 用 hook 清单回填一次 iconPng（2026-12-16）
+    LaunchedEffect(revision, effectivePrefs) {
+        fun needsIcon(sa: ShortcutAction): Boolean =
+            (sa.kind == ShortcutKind.QS_TILE && sa.packageName.isNullOrEmpty() && sa.iconPng == null) ||
+                sa.children?.any { needsIcon(it) } == true
+        if (!workingList.any { needsIcon(it) }) return@LaunchedEffect
+        val panel = withContext(Dispatchers.IO) {
+            QsTileClickBridge.queryPanelTiles(context, RelayToken.current())
+        }.orEmpty()
+        if (panel.isEmpty()) return@LaunchedEffect
+        val iconBySpec = panel.mapNotNull { t -> t.iconPng?.let { t.spec to it } }.toMap()
+        var changed = false
+        fun fillIcon(sa: ShortcutAction): ShortcutAction {
+            var out = sa
+            if (sa.kind == ShortcutKind.QS_TILE && sa.packageName.isNullOrEmpty() && sa.iconPng == null) {
+                iconBySpec[sa.serviceName.orEmpty()]?.let { out = sa.copy(iconPng = it); changed = true }
+            }
+            sa.children?.let { kids ->
+                val newKids = kids.map { fillIcon(it) }
+                if (newKids != kids) out = out.copy(children = newKids)
+            }
+            return out
+        }
+        val updated = workingList.map { fillIcon(it) }
+        if (changed) {
+            workingList = updated
+            ShortcutStore.saveUserShortcuts(effectivePrefs, updated)
+        }
     }
     // 批量选择模式（长按行进入）：顶栏变形 + 删除收底（HyperOS 闹钟批量范式）
     var selectionMode by remember { mutableStateOf(false) }
@@ -132,7 +166,6 @@ internal fun ShortcutListPage(
     var addStep by remember { mutableStateOf(0) }            // 0 入口 / 1 选择器 / 2 草稿
     var addTab by remember { mutableStateOf(0) }             // 选择器步骤用：0 组件 / 1 快捷方式（磁贴+应用快捷方式）
     var draftShortcut by remember { mutableStateOf<ShortcutAction?>(null) }
-    val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
 
     /**
@@ -178,11 +211,13 @@ internal fun ShortcutListPage(
             },
             label = info.label,
             enabled = true,
-            packageName = info.packageName,
+            // 下拉菜单栏内建磁贴无包名（2026-12-15）：serviceName 存裸 spec
+            packageName = info.packageName.ifEmpty { null },
             activityName = if (isTile || dynamic) null else info.className,
             serviceName = if (isTile) info.className else null,
             shortcutId = if (dynamic) info.shortcutId else null,
-            iconPackageName = info.packageName
+            iconPackageName = info.packageName.ifEmpty { null },
+            iconPng = if (isTile) info.iconPng else null
         )
     }
 
@@ -546,9 +581,17 @@ internal fun ShortcutListPage(
             val decision = ShortcutStore.decideAdd(
                 candidate = updated,
                 enabledCount = enabledCount,
-                storageUnits = ShortcutGroups.storageUnits(workingList)
+                storageUnits = ShortcutGroups.storageUnits(workingList),
+                existing = workingList
             )
-            if (decision is ShortcutStore.AddDecision.RejectedStorageFull) {
+            if (decision is ShortcutStore.AddDecision.RejectedDuplicate) {
+                // 去重闸（2026-12-15）：编辑页已拦截，此处应对旧版本/并发写入兜底
+                Toast.makeText(
+                    context,
+                    context.getString(R.string.shortcut_duplicate_toast),
+                    Toast.LENGTH_LONG
+                ).show()
+            } else if (decision is ShortcutStore.AddDecision.RejectedStorageFull) {
                 // 存储上限：保留 sheet 与草稿，否则用户填完一整轮却什么都没存下
                 Toast.makeText(
                     context,
@@ -665,13 +708,21 @@ private fun AddShortcutSheet(
             }
         },
         endAction = {
-            // 草稿步骤：保存放顶栏（与编辑页一致），表单内只留「测试启动」
+            // 草稿步骤：保存放顶栏（与编辑页一致），表单内只留「测试启动」；
+            // 去重闸（2026-12-15）：同目标已有条目时 ✓ 禁用
             if (step == 2) {
-                IconButton(onClick = { draftBar.onSave?.invoke() }) {
+                IconButton(
+                    onClick = { draftBar.onSave?.invoke() },
+                    enabled = draftBar.canSave
+                ) {
                     Icon(
                         imageVector = MiuixIcons.Basic.Check,
                         contentDescription = stringResource(R.string.layout_sheet_save),
-                        tint = MiuixTheme.colorScheme.primary
+                        tint = if (draftBar.canSave) {
+                            MiuixTheme.colorScheme.primary
+                        } else {
+                            MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.38f)
+                        }
                     )
                 }
             }
@@ -755,6 +806,7 @@ private fun AddShortcutSheet(
                             else -> QsTilePickerPane(
                                 onSelected = { info, isTile -> onPickTile(info, isTile) },
                                 handleSystemBack = false,
+                                backBar = pickerBackBar,
                                 enablePullToRefresh = false
                             )
                         }
@@ -853,10 +905,16 @@ private fun androidx.compose.foundation.lazy.LazyItemScope.ShortcutRow(
                         }
                     }
                 }
-                iconPkg != null -> {
+                shortcut.iconPng != null || iconPkg != null || shortcut.kind == ShortcutKind.QS_TILE -> {
                     {
                         Box(Modifier.alpha(dim)) {
-                            SettingsAppIcon(packageName = iconPkg, appName = shortcut.label, size = 32f)
+                            // 随存的磁贴图标优先；无图标的内建磁贴（2026-12-15）空包名走字首回退
+                            ShortcutIconView(
+                                iconPng = shortcut.iconPng,
+                                packageName = iconPkg ?: "",
+                                appName = shortcut.label,
+                                size = 32f
+                            )
                         }
                     }
                 }

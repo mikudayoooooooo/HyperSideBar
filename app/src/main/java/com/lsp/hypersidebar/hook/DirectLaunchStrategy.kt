@@ -17,6 +17,7 @@ import com.lsp.hypersidebar.util.FreeformLauncher
 import com.lsp.hypersidebar.util.LaunchResult
 import com.lsp.hypersidebar.util.NativeGateBridge
 import com.lsp.hypersidebar.util.QsTileClickBridge
+import com.lsp.hypersidebar.util.QsTileSpecs
 import com.lsp.hypersidebar.util.UnfreezeBridge
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.Trace
@@ -87,8 +88,9 @@ class DirectLaunchStrategy(
         if (shortcut.kind == ShortcutKind.QS_TILE) {
             val pkg = shortcut.packageName ?: ""
             val cls = shortcut.serviceName ?: ""
-            if (pkg.isNotEmpty() && cls.isNotEmpty()) {
-                val full = if (cls.startsWith(".")) "$pkg$cls" else cls
+            // 2026-12-15：目标串两种形态——应用磁贴 "pkg/类名"；下拉菜单栏内建磁贴=裸 spec
+            val target = QsTileSpecs.clickTarget(pkg, cls)
+            if (target != null) {
                 val appCtx = context.applicationContext
                 Thread {
                     // 冻结防线（2026-09-07 方案 2 bind 唤醒 relay）：bind 模块 App 的
@@ -97,12 +99,15 @@ class DirectLaunchStrategy(
                     // 回执后 :ui 再发点击。解冻失败（无 su/超时）不阻塞点击——目标未必
                     // 冻结，此步只是防线；3s 节流内跳过（tobg 重冻以秒计，relay 常开换确定性）。
                     // 退役记录：广播 relay（冻结进程收不到广播，靠白名单续命）→
-                    // kill 预热（误伤目标进程状态）→ 现方案（su 直写 freeze=0，状态零损失）
-                    UnfreezeBridge.unfreezeBlocking(
-                        appCtx, pkg, RelayToken.read(remotePrefs), Trace.current
-                    )
+                    // kill 预热（误伤目标进程状态）→ 现方案（su 直写 freeze=0，状态零损失）。
+                    // 内建磁贴无宿主应用包（pkg 为空），跳过解冻。
+                    if (pkg.isNotEmpty()) {
+                        UnfreezeBridge.unfreezeBlocking(
+                            appCtx, pkg, RelayToken.read(remotePrefs), Trace.current
+                        )
+                    }
                     val viaHook = QsTileClickBridge.sendBlocking(
-                        appCtx, "$pkg/$full", RelayToken.read(remotePrefs)
+                        appCtx, target, RelayToken.read(remotePrefs)
                     )
                     if (!viaHook) {
                         relayLaunchToModule(appCtx, shortcut)

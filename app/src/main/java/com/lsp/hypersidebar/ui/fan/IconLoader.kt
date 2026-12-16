@@ -9,6 +9,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import com.lsp.hypersidebar.util.AppIconCache
+import com.lsp.hypersidebar.util.IconPng
 import kotlin.math.absoluteValue
 
 /**
@@ -24,12 +25,16 @@ fun rememberAppIcon(
     app: FanAppInfo
 ): Pair<Bitmap?, Int> {
     val isRealIcon = !(app.isAction && app.packageName.isEmpty())
-    val state = remember(app.packageName) {
-        mutableStateOf(if (isRealIcon) AppIconCache.peek(app.packageName) else null)
+    // 随存的磁贴图标优先（内建 QS 磁贴无包名，2026-12-16）
+    val pngBitmap = remember(app.iconPng) { IconPng.decode(app.iconPng) }
+    val state = remember(app.packageName, app.iconPng) {
+        mutableStateOf(pngBitmap ?: if (isRealIcon) AppIconCache.peek(app.packageName) else null)
     }
 
-    LaunchedEffect(app.packageName) {
-        if (isRealIcon && state.value == null) {
+    LaunchedEffect(app.packageName, app.iconPng) {
+        if (pngBitmap != null) {
+            state.value = pngBitmap
+        } else if (isRealIcon && state.value == null) {
             state.value = AppIconCache.load(context, app.packageName)
         }
     }

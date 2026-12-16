@@ -358,8 +358,16 @@ internal fun GroupEditPage(
                         BasicComponent(
                             title = member.label.ifBlank { member.id },
                             summary = stringResource(shortcutKindLabelRes(member.kind)),
-                            startAction = if (memberIconPkg != null) {
-                                { SettingsAppIcon(packageName = memberIconPkg, appName = member.label, size = 32f) }
+                            startAction = if (member.iconPng != null || memberIconPkg != null || member.kind == ShortcutKind.QS_TILE) {
+                                {
+                                    // 随存的磁贴图标优先；无图标的内建磁贴空包名走字首回退
+                                    ShortcutIconView(
+                                        iconPng = member.iconPng,
+                                        packageName = memberIconPkg ?: "",
+                                        appName = member.label,
+                                        size = 32f
+                                    )
+                                }
                             } else null,
                             endActions = {
                                 // 成员开关：控制展开后是否出现（§5.3，不动根栏容量）

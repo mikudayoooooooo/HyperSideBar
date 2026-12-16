@@ -11,6 +11,10 @@ import androidx.activity.OnBackPressedCallback
 import com.lsp.hypersidebar.prefs.HostPackages
 import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.prefs.PrefsFiles
+import com.lsp.hypersidebar.util.IconPng
+import com.lsp.hypersidebar.util.QsPanelTile
+import com.lsp.hypersidebar.util.QsTileClickBridge
+import com.lsp.hypersidebar.util.QsTileSpecs
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.ShortcutRootCatalog
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +25,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.runtime.Composable
@@ -53,14 +59,27 @@ import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
 private const val TAG = "ShortcutSettings"
 
-/** C3（批次 3）：扫到的单个 TileService 或 manifest 静态快捷方式。 */
+/** 选择器里「来自下拉菜单栏」条目的伪分组键（不可能是真实包名） */
+private const val PANEL_TILES_KEY = "\u0000panel"
+
+/** 下拉菜单栏磁贴清单的加载结果（known=false = SystemUI hook 未应答/读取失败） */
+private data class PanelTilesState(
+    val tiles: List<QsTileInfo>,
+    val known: Boolean
+)
+
+/** C3（批次 3）：扫到的单个 TileService 或 manifest 静态快捷方式（2026-12-15 + 下拉菜单栏磁贴）。 */
 data class QsTileInfo(
     val packageName: String,
     val className: String,
     val label: String,
     val appLabel: String,
     /** 非 null=动态/固定快捷方式（桥应答 t=d，启动走 startShortcut 桌面代发）；null=manifest/磁贴 */
-    val shortcutId: String? = null
+    val shortcutId: String? = null,
+    /** true=来自系统下拉菜单栏（内建磁贴 packageName 为空、className 存裸 spec） */
+    val fromPanel: Boolean = false,
+    /** 下拉菜单栏回带的真实图标（base64 PNG，可缺省） */
+    val iconPng: String? = null
 )
 
 /** 按 app 归组后的选择器条目容器（L2 应用列表 / L3 条目共用）。 */
@@ -159,6 +178,45 @@ private fun buildTileApps(context: Context, shortcuts: List<QsTileInfo>): List<Q
         val raw = (t.firstOrNull() ?: s.first()).appLabel
         QsTileAppInfo(pkg, labelOf(pkg, raw), t, s)
     }.sortedBy { it.appLabel.lowercase() }
+}
+
+/**
+ * SystemUI 回包的面板清单 → 选择器条目（2026-12-15）。保持面板顺序，过滤「编辑」占位：
+ * - `custom(pkg/cls)`：解析回组件（点击仍走既有 `pkg/cls` 协议），label 缺省回退到应用扫描结果；
+ * - 其它：内建磁贴，packageName 为空、className 存裸 spec，点击由 hook 按 spec 直点。
+ */
+internal fun buildPanelTiles(context: Context, raw: List<QsPanelTile>): List<QsTileInfo> {
+    val knownTiles = loadQsTiles(context)
+    return raw.asSequence()
+        .filterNot { QsTileSpecs.isPlaceholder(it.spec) }
+        .mapNotNull { entry ->
+            val label = entry.label.trim()
+            if (QsTileSpecs.isCustomSpec(entry.spec)) {
+                val parsed = QsTileSpecs.parseCustom(entry.spec) ?: return@mapNotNull null
+                val (pkg, cls) = parsed
+                val known = knownTiles.firstOrNull {
+                    it.packageName == pkg && it.className == cls
+                }
+                QsTileInfo(
+                    packageName = pkg,
+                    className = cls,
+                    label = label.ifEmpty { known?.label ?: cls.substringAfterLast('.') },
+                    appLabel = known?.appLabel ?: pkg,
+                    fromPanel = true,
+                    iconPng = entry.iconPng
+                )
+            } else {
+                QsTileInfo(
+                    packageName = "",
+                    className = entry.spec,
+                    label = label.ifEmpty { entry.spec },
+                    appLabel = "",
+                    fromPanel = true,
+                    iconPng = entry.iconPng
+                )
+            }
+        }
+        .toList()
 }
 
 /**
@@ -288,6 +346,7 @@ object ManifestShortcutsBridge {
  *
  * @param handleSystemBack 页模式接管系统返回（L3→L2 一级）；sheet 内 false
  * @param bar 顶栏刷新桥（仅页模式；sheet 内 null = 每次打开天然重扫）
+ * @param backBar sheet 内嵌模式的内部返回桥（页模式不传：页模式自己有 back callback）
  */
 @Composable
 internal fun QsTilePickerPane(
@@ -295,6 +354,7 @@ internal fun QsTilePickerPane(
     modifier: Modifier = Modifier,
     handleSystemBack: Boolean = true,
     bar: RefreshBar? = null,
+    backBar: PickerBackBar? = null,
     /** sheet 内为 false：OverlayBottomSheet 自己处理嵌套滚动 */
     enablePullToRefresh: Boolean = true
 ) {
@@ -314,6 +374,20 @@ internal fun QsTilePickerPane(
         onDispose { }
     }
     val bridgedShortcuts = ManifestShortcutsBridge.shortcuts
+    // 下拉菜单栏磁贴清单（2026-12-15）：hook 有序广播回带；hook 缺席 ⇒ known=false
+    val panelTiles by produceState<PanelTilesState>(
+        initialValue = PanelTilesState(emptyList(), false),
+        key1 = context.applicationContext,
+        key2 = refreshToken.toString()
+    ) {
+        value = withContext(Dispatchers.IO) {
+            val raw = QsTileClickBridge.queryPanelTiles(context, RelayToken.current())
+            PanelTilesState(
+                tiles = raw?.let { buildPanelTiles(context, it) }.orEmpty(),
+                known = raw != null
+            )
+        }
+    }
     val apps by produceState<List<QsTileAppInfo>>(
         initialValue = emptyList(),
         key1 = context.applicationContext,
@@ -359,6 +433,21 @@ internal fun QsTilePickerPane(
     var selectedGroup by remember { mutableStateOf(true) } // true=磁贴 false=快捷方式
     var selectedPackage by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
+
+    // sheet 内嵌模式：把内部栈（L3 应用条目/下拉菜单栏列表）通过桥交给 sheet，
+    // 顶栏 ← 与系统返回先退一层再退步骤；页模式由下面的 OnBackPressedCallback 承担
+    DisposableEffect(backBar, handleSystemBack) {
+        if (!handleSystemBack) {
+            backBar?.onBack = {
+                val atL3 = selectedPackage != null
+                if (atL3) selectedPackage = null
+                atL3
+            }
+        }
+        onDispose {
+            if (!handleSystemBack) backBar?.onBack = null
+        }
+    }
 
     val activity = LocalContext.current as? ComponentActivity
     // 内部返回栈只到 L2（某应用的条目列表）；L1 的返回交给 nav3 NavDisplay 弹栈
@@ -470,6 +559,30 @@ internal fun QsTilePickerPane(
                     )
                 }
             }
+            // 下拉菜单栏磁贴入口（2026-12-15）：放在搜索栏之下、应用列表之上，与按应用分组的
+            // 列表分开、单列一张卡说明来源；仅有 SystemUI hook 应答时可用（模块 App 自己读不到
+            // sysui_qs_tiles）。
+            if (isTiles) {
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        ArrowPreference(
+                            title = stringResource(R.string.qs_panel_tiles_entry_title),
+                            summary = when {
+                                !panelTiles.known ->
+                                    stringResource(R.string.qs_panel_tiles_unavailable)
+                                panelTiles.tiles.isEmpty() ->
+                                    stringResource(R.string.qs_panel_tiles_empty)
+                                else -> stringResource(
+                                    R.string.qs_panel_tiles_entry_summary,
+                                    panelTiles.tiles.size
+                                )
+                            },
+                            onClick = { selectedPackage = PANEL_TILES_KEY },
+                            enabled = panelTiles.known
+                        )
+                    }
+                }
+            }
             item {
                 Text(
                     text = stringResource(R.string.qs_tile_picker_count, groupApps.size),
@@ -494,6 +607,26 @@ internal fun QsTilePickerPane(
                     },
                     onClick = { selectedPackage = app.packageName }
                 )
+            }
+        } else if (selectedPackage == PANEL_TILES_KEY) {
+            // 下拉菜单栏磁贴（2026-12-15）：保持面板顺序
+            if (panelTiles.tiles.isEmpty()) {
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = stringResource(R.string.qs_panel_tiles_empty),
+                            modifier = Modifier.padding(16.dp),
+                            color = MiuixTheme.colorScheme.onSurfaceVariantSummary
+                        )
+                    }
+                }
+            } else {
+                items(
+                    panelTiles.tiles,
+                    key = { "panel/" + it.packageName + "/" + it.className }
+                ) { item ->
+                    PickerRow(item) { onSelected(item, true) }
+                }
             }
         } else {
             // L3：该应用在当前类型下的可用条目
@@ -543,17 +676,31 @@ internal fun QsTilePickerPage(
 
 @Composable
 private fun PickerRow(item: QsTileInfo, onClick: () -> Unit) {
-    // 摘要=包名 · 类短名，>40 字符截断（§UI 规范：长文本摘要统一观感）
-    val raw = "${item.packageName} · ${item.className.substringAfterLast('.')}"
+    // 摘要=包名 · 类短名，>40 字符截断（§UI 规范：长文本摘要统一观感）；
+    // 下拉菜单栏内建磁贴无包名，不写摘要
+    val raw = if (item.packageName.isEmpty()) "" else {
+        "${item.packageName} · ${item.className.substringAfterLast('.')}"
+    }
+    // 空摘要必须传 null（传 "" 会让 miuix 仍按两行布局排版，标题与图标上下错位）
+    val summaryText: String? = if (raw.isEmpty()) null else if (raw.length > 40) raw.take(38) + "…" else raw
     ArrowPreference(
         title = item.label,
-        summary = if (raw.length > 40) raw.take(38) + "…" else raw,
+        summary = summaryText,
         startAction = {
-            SettingsAppIcon(
-                packageName = item.packageName,
-                appName = item.appLabel,
-                size = 28f
-            )
+            val icon = remember(item.iconPng) { IconPng.decode(item.iconPng) }
+            if (icon != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = icon.asImageBitmap(),
+                    contentDescription = item.label,
+                    modifier = Modifier.size(28.dp)
+                )
+            } else {
+                SettingsAppIcon(
+                    packageName = item.packageName,
+                    appName = item.appLabel.ifEmpty { item.label },
+                    size = 28f
+                )
+            }
         },
         onClick = onClick
     )

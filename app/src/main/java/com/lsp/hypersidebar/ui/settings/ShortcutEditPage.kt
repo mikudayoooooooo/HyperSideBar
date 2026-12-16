@@ -33,10 +33,13 @@ import androidx.compose.ui.unit.dp
 import com.lsp.hypersidebar.R
 import com.lsp.hypersidebar.util.DefaultLaunchStrategy
 import com.lsp.hypersidebar.util.LaunchResult
+import com.lsp.hypersidebar.util.RemotePrefsBridge
 import com.lsp.hypersidebar.util.ShortcutAction
+import com.lsp.hypersidebar.util.ShortcutDedup
 import com.lsp.hypersidebar.util.ShortcutKind
 import com.lsp.hypersidebar.util.ShortcutLauncher
 import com.lsp.hypersidebar.util.ShortcutServiceSpec
+import com.lsp.hypersidebar.util.ShortcutStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -64,6 +67,8 @@ internal class ShortcutEditBar {
     var onSave: (() -> Unit)? = null
     /** 离开草稿页时把**当前编辑内容**快照出去（2026-12-06）。 */
     var onBackSnapshot: (() -> ShortcutAction)? = null
+    /** false = 当前编辑内容与已有快捷方式同目标（2026-12-15 去重闸）：顶栏保存按钮禁用 */
+    var canSave by mutableStateOf(true)
 }
 
 @Composable
@@ -179,8 +184,36 @@ internal fun ShortcutEditPage(
         return updated
     }
 
+    val effectivePrefs = RemotePrefsBridge.prefs ?: prefs
+    val existingShortcuts = remember(effectivePrefs, shortcut.id) {
+        ShortcutStore.loadUserShortcuts(effectivePrefs)
+    }
+    val saveCandidate = snapshot()
+    // 去重闸（2026-12-15）：当前表单与已有条目（含组成员）同目标 ⇒ 顶栏 ✓ 禁用 +
+    // 保存函数早退；存储层（ShortcutStore.add/update/decideAdd）另设兜底。
+    val duplicate = ShortcutDedup.findDuplicate(saveCandidate, existingShortcuts)
+
+    // 去重提示用 toast（2026-12-15）：不占页面空间；顶栏 ✓ 禁用 + 存储层兜底
+    LaunchedEffect(duplicate?.id) {
+        if (duplicate != null) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.shortcut_duplicate_toast),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     // 顶栏 ✓ = 保存（内容与原底部保存按钮逐行一致）
     fun saveAction() {
+        if (duplicate != null) {
+            Toast.makeText(
+                context,
+                context.getString(R.string.shortcut_duplicate_toast),
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         onSave(snapshot())
     }
 
@@ -235,11 +268,13 @@ internal fun ShortcutEditPage(
         SideEffect {
             bar.onSave = { saveAction() }
             bar.onBackSnapshot = { snapshot() }
+            bar.canSave = duplicate == null
         }
         DisposableEffect(Unit) {
             onDispose {
                 bar.onSave = null
                 bar.onBackSnapshot = null
+                bar.canSave = true
             }
         }
     }
@@ -401,11 +436,19 @@ internal fun ShortcutEditPage(
                             )
                         }
                         ShortcutKind.QS_TILE -> {
-                            // 磁贴组件只读展示（由选择器扫描回填，SystemUI hook 直点触发）
+                            // 磁贴组件只读展示（由选择器扫描回填，SystemUI hook 直点触发）；
+                            // 下拉菜单栏内建磁贴无包名（2026-12-15）：显示来源 + 裸 spec
                             Text(text = stringResource(R.string.shortcut_qs_tile_target), style = MiuixTheme.textStyles.body1)
                             Spacer(Modifier.height(8.dp))
                             Text(
-                                text = "${packageName.ifEmpty { "?" }}/${serviceName.ifEmpty { "?" }}",
+                                text = if (packageName.isEmpty()) {
+                                    stringResource(
+                                        R.string.shortcut_qs_tile_panel_target,
+                                        serviceName.ifEmpty { "?" }
+                                    )
+                                } else {
+                                    "$packageName/${serviceName.ifEmpty { "?" }}"
+                                },
                                 color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                                 style = MiuixTheme.textStyles.footnote1
                             )

@@ -238,7 +238,13 @@
     <string name="qs_tile_group_shortcuts">应用快捷方式</string>
     <string name="qs_tile_item_count">%1$d 个磁贴</string>
     <string name="qs_shortcut_item_count">%1$d 个快捷方式</string>
+    <string name="qs_panel_tiles_entry_title">来自下拉菜单栏</string>
+    <string name="qs_panel_tiles_entry_summary">%1$d 个</string>
+    <string name="qs_panel_tiles_unavailable">需要 SystemUI hook</string>
+    <string name="qs_panel_tiles_empty">暂无磁贴</string>
     <string name="shortcut_qs_tile_target">磁贴组件</string>
+    <string name="shortcut_qs_tile_panel_target">%1$s</string>
+    <string name="shortcut_duplicate_toast">已有相同的快捷方式，不能重复保存</string>
     <string name="all_apps_title">全部应用</string>
     <string name="all_apps_added_header">已添加</string>
     <string name="all_apps_load_failed">应用列表加载失败（数据源不可达）</string>

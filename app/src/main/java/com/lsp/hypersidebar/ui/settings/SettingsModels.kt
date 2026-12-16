@@ -376,7 +376,8 @@ internal fun GroupIconPreview(
                 else -> Modifier.offset(x = (cell - child - gap).dp, y = (cell - child - gap).dp)
             }
             Box(modifier = mod) {
-                SettingsAppIcon(
+                ShortcutIconView(
+                    iconPng = m.iconPng,
                     packageName = m.iconPackageName ?: m.packageName ?: "",
                     appName = m.label,
                     size = child

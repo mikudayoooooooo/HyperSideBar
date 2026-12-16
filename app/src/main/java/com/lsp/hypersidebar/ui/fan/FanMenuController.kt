@@ -294,7 +294,8 @@ class FanMenuController(
                         FanAppInfo(
                             packageName = child.iconPackageName ?: child.packageName ?: "",
                             appName = child.label,
-                            actionHandle = { ctx -> launchStrategy.launchShortcut(ctx, child) }
+                            actionHandle = { ctx -> launchStrategy.launchShortcut(ctx, child) },
+                            iconPng = child.iconPng
                         )
                     }
                 )
@@ -313,7 +314,8 @@ class FanMenuController(
                         } else {
                             launchStrategy.launchShortcut(ctx, sa)
                         }
-                    }
+                    },
+                    iconPng = sa.iconPng
                 )
             }
         }

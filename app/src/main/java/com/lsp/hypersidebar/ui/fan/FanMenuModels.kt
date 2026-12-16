@@ -15,7 +15,9 @@ data class FanAppInfo(
      * 而非启动）；children 各自带 actionHandle（按单条路径装配——子项启动/统计零特殊化）。
      * packageName = iconPackageName ?: ""（纯图标源：借用图标走 AppIconCache，拼贴时空）。
      */
-    val group: List<FanAppInfo>? = null
+    val group: List<FanAppInfo>? = null,
+    /** 随快捷方式保存的图标（base64 PNG，2026-12-16）：优先于按包名取图标 */
+    val iconPng: String? = null
 ) {
     val isAction: Boolean get() = actionHandle != null
 }

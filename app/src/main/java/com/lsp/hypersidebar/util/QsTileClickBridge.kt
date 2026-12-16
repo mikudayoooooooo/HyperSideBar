@@ -40,6 +40,44 @@ object QsTileClickBridge {
     fun sendPrebindBlocking(context: Context, componentName: String, token: String?): Boolean =
         send(context, componentName, token, prebind = true)
 
+    /**
+     * 查询当前下拉菜单栏的磁贴清单（spec+label，面板顺序；2026-12-15）。
+     *
+     * 有序广播进 SystemUI 进程，hook 侧回带 resultExtras JSON（见 [QsTileSpecs]）。
+     * hook 不在 / 令牌被拒 / 解析失败返回 null；成功但面板为空返回空表。
+     * 须在后台线程调用（阻塞等回执 ≤ [RESULT_TIMEOUT_MS]）。
+     */
+    fun queryPanelTiles(context: Context, token: String?): List<QsPanelTile>? {
+        val latch = CountDownLatch(1)
+        var json: String? = null
+        val intent = Intent(PrefKeys.QS_TILE_LIST_ACTION)
+            .setPackage(HostPackages.SYSTEM_UI)
+        RelayToken.attach(intent, token)
+        return try {
+            context.sendOrderedBroadcast(
+                intent,
+                null,
+                object : BroadcastReceiver() {
+                    override fun onReceive(c: Context, i: Intent) {
+                        if (resultCode == PrefKeys.QS_TILE_LIST_CODE_OK) {
+                            json = getResultExtras(false)?.getString(PrefKeys.QS_TILE_LIST_EXTRA)
+                        }
+                        latch.countDown()
+                    }
+                },
+                Handler(Looper.getMainLooper()),
+                0, null, null
+            )
+            if (!latch.await(RESULT_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                Log.i(TAG, "panel tile list timeout")
+            }
+            json?.let { QsTileSpecs.parsePanelJson(it) }
+        } catch (e: Exception) {
+            Log.w(TAG, "panel tile list query failed: ${e.message}")
+            null
+        }
+    }
+
     private fun send(context: Context, componentName: String, token: String?, prebind: Boolean): Boolean {
         val latch = CountDownLatch(1)
         var delivered = false

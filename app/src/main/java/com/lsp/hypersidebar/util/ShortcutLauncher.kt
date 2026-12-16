@@ -909,16 +909,25 @@ object ShortcutLauncher {
     ): LaunchResult {
         val validation = validateQsTile(context, action)
         if (validation is LaunchResult.Failure) return validation
-        val pkg = action.packageName ?: return LaunchResult.Failure(
-            FailureReason.INVALID_CONFIG, "packageName is empty"
-        )
+        val pkg = action.packageName
         val cls = action.serviceName ?: return LaunchResult.Failure(
             FailureReason.INVALID_CONFIG, "serviceName is empty"
         )
-        val fullCls = if (cls.startsWith(".")) "$pkg$cls" else cls
+        // 2026-12-15：点击目标两种形态——应用磁贴 "pkg/完整类名"；下拉菜单栏内建磁贴=
+        // 裸 spec（无包名、无组件名，root 的 click-tile 点不到，只能 hook 数据层直点）。
+        val target = QsTileSpecs.clickTarget(pkg, cls) ?: return LaunchResult.Failure(
+            FailureReason.INVALID_CONFIG, "serviceName is empty"
+        )
+        val isSystemSpec = pkg.isNullOrEmpty()
         // 首选 SystemUI hook 直点（模块 App 也直接可广播，与 :ui 同一接收器）
-        if (QsTileClickBridge.sendBlocking(context, "$pkg/$fullCls", RelayToken.current())) {
-            return LaunchResult.Success(ComponentName(pkg, cls))
+        if (QsTileClickBridge.sendBlocking(context, target, RelayToken.current())) {
+            return LaunchResult.Success(if (isSystemSpec) null else ComponentName(pkg!!, cls))
+        }
+        if (isSystemSpec) {
+            return LaunchResult.Failure(
+                FailureReason.LAUNCH_EXCEPTION,
+                "system QS tile requires SystemUI hook (no component for click-tile)"
+            )
         }
         // 回退：root 三连（编辑页测试可见 QS 闪现，属可接受代价）
         if (!allowRootFallback) {
@@ -967,12 +976,24 @@ object ShortcutLauncher {
         }
     }
 
-    /** QS_TILE 轻量验证：包已安装 + 字段齐全即可（QS 归属无法静态判断）。 */
+    /**
+     * QS_TILE 轻量验证：
+     * - 应用磁贴（有包名）：包已安装 + 字段齐全即可（QS 归属无法静态判断）；
+     * - 下拉菜单栏内建磁贴（无包名，2026-12-15）：serviceName 非空且是合法裸 spec（不含 '/' 的
+     *   非 custom 形态）即可——是否在面板/是否存在由 SystemUI hook 运行时裁决。
+     */
     private fun validateQsTile(context: Context, action: ShortcutAction): LaunchResult {
         val pkg = action.packageName
         val cls = action.serviceName
-        if (pkg.isNullOrEmpty() || cls.isNullOrEmpty()) {
-            return LaunchResult.Failure(FailureReason.INVALID_CONFIG, "packageName or serviceName is empty")
+        if (cls.isNullOrEmpty()) {
+            return LaunchResult.Failure(FailureReason.INVALID_CONFIG, "serviceName is empty")
+        }
+        if (pkg.isNullOrEmpty()) {
+            return if (!cls.contains('/') && QsTileSpecs.isSystemSpec(cls)) {
+                LaunchResult.Success(null)
+            } else {
+                LaunchResult.Failure(FailureReason.INVALID_CONFIG, "invalid system QS tile spec: $cls")
+            }
         }
         return try {
             context.packageManager.getPackageInfo(pkg, 0)

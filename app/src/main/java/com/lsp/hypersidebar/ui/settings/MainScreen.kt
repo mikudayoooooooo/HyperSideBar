@@ -245,11 +245,19 @@ internal fun MainScreen(
                             }
                         }
                         top is SettingsKey.ShortcutEdit -> {
-                            IconButton(onClick = { shortcutEditBar.onSave?.invoke() }) {
+                            // 去重闸（2026-12-15）：与已有快捷方式同目标时顶栏 ✓ 禁用
+                            IconButton(
+                                onClick = { shortcutEditBar.onSave?.invoke() },
+                                enabled = shortcutEditBar.canSave
+                            ) {
                                 Icon(
                                     imageVector = MiuixIcons.Basic.Check,
                                     contentDescription = stringResource(R.string.shortcut_save),
-                                    tint = MiuixTheme.colorScheme.primary
+                                    tint = if (shortcutEditBar.canSave) {
+                                        MiuixTheme.colorScheme.primary
+                                    } else {
+                                        MiuixTheme.colorScheme.onSurfaceVariantSummary.copy(alpha = 0.38f)
+                                    }
                                 )
                             }
                         }
@@ -509,7 +517,9 @@ internal fun MainScreen(
                                 val dynamic = !isTile && item.shortcutId != null
                                 settingsStack[idx] = cur.copy(
                                     shortcut = cur.shortcut.copy(
-                                        packageName = item.packageName,
+                                        // 下拉菜单栏内建磁贴无包名（2026-12-15）：packageName 置空，
+                                        // serviceName 存裸 spec，触发走 hook 按 spec 直点
+                                        packageName = item.packageName.ifEmpty { null },
                                         activityName = if (isTile || dynamic) null else item.className,
                                         serviceName = if (isTile) item.className else null,
                                         shortcutId = if (dynamic) item.shortcutId else null,
@@ -519,7 +529,8 @@ internal fun MainScreen(
                                             else -> com.lsp.hypersidebar.util.ShortcutKind.COMPONENT
                                         },
                                         label = cur.shortcut.label.ifEmpty { item.label },
-                                        iconPackageName = item.packageName
+                                        iconPackageName = item.packageName.ifEmpty { null },
+                                        iconPng = if (isTile) item.iconPng else null
                                     )
                                 )
                             }
@@ -554,7 +565,8 @@ internal fun MainScreen(
                                         },
                                         // 仅当当前名称为空时才用 Activity 标签自动填充，避免覆盖用户已输入的名称
                                         label = cur.shortcut.label.ifEmpty { label },
-                                        iconPackageName = pkg
+                                        iconPackageName = pkg,
+                                        iconPng = null
                                     )
                                 )
                             }

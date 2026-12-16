@@ -19,6 +19,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.lsp.hypersidebar.util.AppIconCache
+import com.lsp.hypersidebar.util.IconPng
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 
@@ -37,9 +38,12 @@ internal fun SettingsAppIcon(
     size: Float
 ) {
     val context = LocalContext.current
-    var bitmap by remember(packageName) { mutableStateOf(AppIconCache.peek(packageName)) }
+    // 空包名（下拉菜单栏内建磁贴）没有应用图标，直接走字首回退，避免无谓的 getApplicationIcon 查询
+    var bitmap by remember(packageName) {
+        mutableStateOf(if (packageName.isBlank()) null else AppIconCache.peek(packageName))
+    }
     LaunchedEffect(packageName) {
-        if (bitmap == null) {
+        if (packageName.isNotBlank() && bitmap == null) {
             bitmap = AppIconCache.load(context, packageName)
         }
     }
@@ -52,6 +56,29 @@ internal fun SettingsAppIcon(
         )
     } else {
         FallbackSettingsIcon(appName, size)
+    }
+}
+
+/**
+ * 快捷方式图标：优先随存的 base64 PNG（内建 QS 磁贴没有应用包名），否则按包名取应用图标，
+ * 都拿不到时由 [SettingsAppIcon] 走字首色块回退。
+ */
+@Composable
+internal fun ShortcutIconView(
+    iconPng: String?,
+    packageName: String,
+    appName: String,
+    size: Float
+) {
+    val bmp = remember(iconPng) { IconPng.decode(iconPng) }
+    if (bmp != null) {
+        Image(
+            painter = BitmapPainter(bmp.asImageBitmap()),
+            contentDescription = appName,
+            modifier = Modifier.size(size.dp)
+        )
+    } else {
+        SettingsAppIcon(packageName = packageName, appName = appName, size = size)
     }
 }
 

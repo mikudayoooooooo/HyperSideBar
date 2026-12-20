@@ -10,6 +10,7 @@ import android.widget.Toast
 import com.lsp.hypersidebar.prefs.HostPackages
 import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.ui.fan.FanLaunchStrategy
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.LaunchResult
 import com.lsp.hypersidebar.util.NativeGateBridge
@@ -41,9 +42,17 @@ class BroadcastLaunchStrategy(
     private val relayToken: () -> String? = { null }
 ) : FanLaunchStrategy {
 
-    override fun launchFreeform(context: Context, pkg: String, source: String?) {
-        sendToRelay(context, "freeform pkg=$pkg") {
+    override fun launchFreeform(context: Context, pkg: String, source: String?, userId: Int) {
+        if (!AppKey.isSupported(userId)) {
+            HLog.w(TAG, "relay rejected invalid userId: user=$userId pkg=$pkg")
+            return
+        }
+        val key = AppKey(pkg, userId)
+        sendToRelay(context, "freeform user=$userId pkg=$pkg key=${key.wire}") {
             putExtra(PrefKeys.FAN_EXTRA_PKG, pkg)
+            if (userId != AppKey.MAIN_USER_ID) {
+                putExtra(PrefKeys.FAN_EXTRA_USER_ID, userId)
+            }
             source?.let { putExtra(PrefKeys.FAN_EXTRA_SOURCE, it) }
         }
     }

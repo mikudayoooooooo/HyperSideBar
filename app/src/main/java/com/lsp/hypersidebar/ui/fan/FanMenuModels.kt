@@ -2,6 +2,7 @@ package com.lsp.hypersidebar.ui.fan
 
 import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.Color
+import com.lsp.hypersidebar.util.AppKey
 
 /** 深色下选中板透明度：改用 primary 系低透明度，避免亮板在暗底过曝。 */
 private const val SELECTION_PLATE_ALPHA_DARK = 0.30f
@@ -17,9 +18,12 @@ data class FanAppInfo(
      */
     val group: List<FanAppInfo>? = null,
     /** 随快捷方式保存的图标（base64 PNG，2026-12-16）：优先于按包名取图标 */
-    val iconPng: String? = null
+    val iconPng: String? = null,
+    /** 追加到末尾，兼容既有位置参数构造；0=主实例，999=XSpace 双开。 */
+    val userId: Int = 0
 ) {
     val isAction: Boolean get() = actionHandle != null
+    val key: AppKey get() = AppKey(packageName, userId)
 }
 
 data class FanConfig(

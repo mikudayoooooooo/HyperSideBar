@@ -92,7 +92,54 @@ class ConfigBackupTest {
             ConfigBackup.decode("""{"schema":"other","version":1}""")
         }
         assertThrows(ConfigBackup.BackupFormatException::class.java) {
-            ConfigBackup.decode("""{"schema":"${ConfigBackup.SCHEMA}","version":2}""")
+            ConfigBackup.decode("""{"schema":"${ConfigBackup.SCHEMA}","version":3}""")
+        }
+    }
+
+    @Test
+    fun versionTwoRoundTripPreservesCompositeKeys() {
+        val snapshot = ConfigBackup.Snapshot(
+            settings = emptyMap(),
+            customApps = setOf("com.target", "com.target,,user999"),
+            customAppsOrder = listOf("com.target,,user999", "com.target"),
+            shortcuts = null
+        )
+        val encoded = ConfigBackup.encode(snapshot)
+        assertEquals(2, JSONObject(encoded).getInt("version"))
+        val decoded = ConfigBackup.decode(encoded)
+        assertEquals(snapshot.customApps, decoded.customApps)
+        assertEquals(snapshot.customAppsOrder, decoded.customAppsOrder)
+    }
+
+    @Test
+    fun versionOneBareKeysRemainReadable() {
+        val decoded = ConfigBackup.decode(
+            json(
+                "{}",
+                ""","customApps":["com.target"],"customAppsOrder":["com.target"]"""
+            )
+        )
+        assertEquals(setOf("com.target"), decoded.customApps)
+        assertEquals(listOf("com.target"), decoded.customAppsOrder)
+    }
+
+    @Test
+    fun invalidCompositeKeySegmentsAreRejected() {
+        val invalid = listOf(
+            "com.target,,user0",
+            "com.target,,999",
+            "com.target,,user0999",
+            "com.target,,user1000",
+            "com.target,,user999,,extra"
+        )
+        invalid.forEach { key ->
+            val obj = JSONObject()
+                .put("schema", ConfigBackup.SCHEMA)
+                .put("version", 2)
+                .put("customApps", JSONArray().put(key))
+            assertThrows("应拒绝非法复合 key：$key", ConfigBackup.BackupFormatException::class.java) {
+                ConfigBackup.decode(obj.toString())
+            }
         }
     }
 

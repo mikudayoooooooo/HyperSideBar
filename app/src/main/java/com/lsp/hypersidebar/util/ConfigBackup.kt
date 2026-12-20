@@ -32,7 +32,7 @@ import java.util.Locale
 object ConfigBackup {
 
     const val SCHEMA = "hypersidebar.backup"
-    const val VERSION = 1
+    const val VERSION = 2
 
     /** 单份备份文本上限（防病态文件把进程拖死；正常备份 < 100KB）。 */
     const val MAX_CHARS = 512 * 1024
@@ -42,8 +42,6 @@ object ConfigBackup {
 
     /** 固定应用 / 排序键上限（同上）。 */
     private const val MAX_APPS = 512
-
-    private val PKG_RE = Regex("[A-Za-z0-9_.]+")
 
     // ===== 键白名单（导出/导入的唯一来源） =====
 
@@ -194,10 +192,10 @@ object ConfigBackup {
         }
         val customApps = runCatching {
             prefs.getStringSet(PrefKeys.CUSTOM_APPS, emptySet()).orEmpty()
-                .filter { it.length <= 200 && it.matches(PKG_RE) }
+                .filter { it.length <= 200 && AppKey.isValid(it) }
                 .toSet()
         }.getOrDefault(emptySet())
-        val customAppsOrder = readOrder(prefs).filter { it.length <= 200 && it.matches(PKG_RE) }
+        val customAppsOrder = readOrder(prefs).filter { it.length <= 200 && AppKey.isValid(it) }
         val shortcuts = runCatching {
             ShortcutStore.loadUserShortcuts(prefs).filter { it.id.isNotBlank() }
         }.getOrDefault(emptyList())
@@ -281,7 +279,7 @@ object ConfigBackup {
             val out = HashSet<String>(arr.length())
             for (i in 0 until arr.length()) {
                 val pkg = arr.optString(i, "")
-                if (!pkg.matches(PKG_RE)) throw BackupFormatException("customApps 第 $i 项非法：$pkg")
+                if (!AppKey.isValid(pkg)) throw BackupFormatException("customApps 第 $i 项非法：$pkg")
                 out.add(pkg)
             }
             out
@@ -291,7 +289,7 @@ object ConfigBackup {
             if (arr.length() > MAX_APPS) throw BackupFormatException("customAppsOrder 条目过多")
             (0 until arr.length()).map {
                 val pkg = arr.optString(it, "")
-                if (!pkg.matches(PKG_RE)) throw BackupFormatException("customAppsOrder 第 $it 项非法：$pkg")
+                if (!AppKey.isValid(pkg)) throw BackupFormatException("customAppsOrder 第 $it 项非法：$pkg")
                 pkg
             }
         }
@@ -357,12 +355,13 @@ object ConfigBackup {
             settingsWritten++
         }
         // 固定应用：备份里可能含当前设备未安装的包，直接写入会让它们出现在列表里但无法启动。
-        // 跳过未安装项，并返回成功/失败计数；customAppsOrder 同样过滤，保持顺序表可用。
-        val keptApps = snapshot.customApps?.filter { pkg ->
-            runCatching { isPackageInstalled(pkg) }.getOrDefault(false)
+        // 安装检查只收到真包名（复合 key 先 strip），prefs 仍保留原 wire key；未安装项跳过，
+        // 并返回成功/失败计数，customAppsOrder 同样过滤。
+        val keptApps = snapshot.customApps?.filter { wire ->
+            runCatching { isPackageInstalled(AppKey.parse(wire).packageName) }.getOrDefault(false)
         }
-        val keptOrder = snapshot.customAppsOrder?.filter { pkg ->
-            runCatching { isPackageInstalled(pkg) }.getOrDefault(false)
+        val keptOrder = snapshot.customAppsOrder?.filter { wire ->
+            runCatching { isPackageInstalled(AppKey.parse(wire).packageName) }.getOrDefault(false)
         }
         // 空集两段写（2026-11-20 OS3 实测"导入空固定应用→DB 残留旧值"）：空集 putStringSet
         // 在框架 DB 层不生效 ⇒ 删行落库，主 commit 成功后回填空集进内存快照（ConfigSync

@@ -37,7 +37,10 @@ object ContextLaunchLog {
             for (tgt in tgtObj.keys().asSequence()) {
                 val arr = runCatching { tgtObj.optJSONArray(tgt) }.getOrNull() ?: continue
                 val ts = (0 until arr.length()).mapNotNull { arr.optLong(it, -1L).takeIf { v -> v > 0 } }
-                if (ts.isNotEmpty()) targets[tgt] = ts.sorted()
+                if (ts.isNotEmpty()) {
+                    val key = AppKey.parse(tgt).wire
+                    targets[key] = (targets[key].orEmpty() + ts).sorted()
+                }
             }
             if (targets.isNotEmpty()) out[src] = targets
         }
@@ -49,7 +52,7 @@ object ContextLaunchLog {
         val root = JSONObject()
         TreeMap(log).forEach { (src, targets) ->
             val t = JSONObject()
-            TreeMap(targets).forEach { (tgt, ts) -> t.put(tgt, JSONArray(ts)) }
+            TreeMap(normalizeTargets(targets)).forEach { (tgt, ts) -> t.put(tgt, JSONArray(ts)) }
             root.put(src, t)
         }
         return root.toString()
@@ -60,7 +63,7 @@ object ContextLaunchLog {
         val out = LinkedHashMap<String, Map<String, List<Long>>>()
         log.forEach { (src, targets) ->
             val kept = LinkedHashMap<String, List<Long>>()
-            targets.forEach { (tgt, ts) ->
+            normalizeTargets(targets).forEach { (tgt, ts) ->
                 val live = ts.filter { nowMs - it < WINDOW_MS }
                 if (live.isNotEmpty()) kept[tgt] = live
             }
@@ -69,17 +72,23 @@ object ContextLaunchLog {
         return out
     }
 
-    /** 追加一条记录（保持升序 + 每对封顶丢最旧）；source/target 非法（空/自指）原样返回 */
+    /** 追加一条记录（保持升序 + 每对封顶丢最旧）；target 先规范化为 wire key。 */
     fun append(
         log: Map<String, Map<String, List<Long>>>,
         source: String,
         target: String,
         nowMs: Long
     ): Map<String, Map<String, List<Long>>> {
-        if (source.isBlank() || target.isBlank() || source == target) return log
-        val targets = LinkedHashMap(log[source].orEmpty())
-        val ts = (targets[target].orEmpty() + nowMs).sorted()
-        targets[target] = if (ts.size > PER_PAIR_CAP) ts.subList(ts.size - PER_PAIR_CAP, ts.size) else ts
+        if (source.isBlank() || target.isBlank()) return log
+        val normalizedTarget = AppKey.parse(target).wire
+        if (source == normalizedTarget) return log
+        val targets = LinkedHashMap(normalizeTargets(log[source].orEmpty()))
+        val ts = (targets[normalizedTarget].orEmpty() + nowMs).sorted()
+        targets[normalizedTarget] = if (ts.size > PER_PAIR_CAP) {
+            ts.subList(ts.size - PER_PAIR_CAP, ts.size)
+        } else {
+            ts
+        }
         val out = LinkedHashMap(log)
         out[source] = targets
         return out
@@ -88,12 +97,12 @@ object ContextLaunchLog {
     /** 排序用：`log[source]` 各 target 的（调用方已剪枝的）计数——喂 SuggestionRanker */
     fun counts(log: Map<String, Map<String, List<Long>>>, source: String?): Map<String, Int> {
         if (source == null) return emptyMap()
-        return log[source].orEmpty().mapValues { it.value.size }
+        return normalizeTargets(log[source].orEmpty()).mapValues { it.value.size }
     }
 
     /** 全源计数表（DataLoader 原料仓缓存用；调用方已剪枝） */
     fun countsAll(log: Map<String, Map<String, List<Long>>>): Map<String, Map<String, Int>> =
-        log.mapValues { (_, targets) -> targets.mapValues { it.value.size } }
+            log.mapValues { (_, targets) -> normalizeTargets(targets).mapValues { it.value.size } }
 
     // ===== Android 读写（薄封装；对象无 init 期状态，JVM 可测纯核心） =====
 
@@ -104,10 +113,29 @@ object ContextLaunchLog {
 
     /** :ui 专用（唯一写入方）：读→剪→记→写；返回是否落盘成功 */
     fun record(res: ContentResolver, source: String?, target: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (source.isNullOrBlank() || target.isBlank() || source == target) return false
+        if (source.isNullOrBlank() || target.isBlank()) return false
         return runCatching {
-            val log = append(prune(read(res), nowMs), source, target, nowMs)
-            Settings.Secure.putString(res, PrefKeys.SECURE_CONTEXT_LAUNCH_LOG, serialize(log))
+            val pruned = prune(read(res), nowMs)
+            val log = append(pruned, source, target, nowMs)
+            if (log === pruned) {
+                false
+            } else {
+                Settings.Secure.putString(res, PrefKeys.SECURE_CONTEXT_LAUNCH_LOG, serialize(log))
+            }
         }.getOrDefault(false)
+    }
+
+    private fun normalizeTargets(targets: Map<String, List<Long>>): Map<String, List<Long>> {
+        val out = LinkedHashMap<String, List<Long>>()
+        targets.forEach { (rawTarget, timestamps) ->
+            val target = AppKey.parse(rawTarget).wire
+            val merged = (out[target].orEmpty() + timestamps).sorted()
+            out[target] = if (merged.size > PER_PAIR_CAP) {
+                merged.subList(merged.size - PER_PAIR_CAP, merged.size)
+            } else {
+                merged
+            }
+        }
+        return out
     }
 }

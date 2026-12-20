@@ -103,6 +103,56 @@ class ConfigBackupFilterTest {
         )
         assertEquals("顺序表同步清空", "[]", prefs.getString(PrefKeys.CUSTOM_APPS_ORDER, null))
     }
+
+    @Test
+    fun `dual only backup checks true package and preserves wire keys`() {
+        val prefs = FakePrefs()
+        val checked = mutableListOf<String>()
+        val snapshot = ConfigBackup.Snapshot(
+            settings = emptyMap(),
+            customApps = linkedSetOf("com.installed.app,,user999"),
+            customAppsOrder = listOf("com.installed.app,,user999"),
+            shortcuts = null,
+        )
+
+        val result = ConfigBackup.apply(prefs, snapshot) {
+            checked += it
+            it == "com.installed.app"
+        }
+
+        result as ConfigBackup.ApplyResult.Success
+        assertEquals(listOf("com.installed.app", "com.installed.app"), checked)
+        assertEquals(1, result.appsWritten)
+        assertEquals(0, result.appsSkipped)
+        assertEquals(
+            setOf("com.installed.app,,user999"),
+            prefs.getStringSet(PrefKeys.CUSTOM_APPS, null)
+        )
+        assertEquals(
+            "[\"com.installed.app,,user999\"]",
+            prefs.getString(PrefKeys.CUSTOM_APPS_ORDER, null)
+        )
+    }
+
+    @Test
+    fun `capture keeps canonical composite keys and drops invalid segments`() {
+        val prefs = FakePrefs()
+        prefs.edit()
+            .putStringSet(
+                PrefKeys.CUSTOM_APPS,
+                hashSetOf("com.target", "com.target,,user999", "com.target,,user0", "bad key")
+            )
+            .putString(
+                PrefKeys.CUSTOM_APPS_ORDER,
+                """["com.target","com.target,,user999","com.target,,user0","bad key"]"""
+            )
+            .commit()
+
+        val snapshot = ConfigBackup.capture(prefs, exportedAt = 1L, appVersion = null)
+
+        assertEquals(setOf("com.target", "com.target,,user999"), snapshot.customApps)
+        assertEquals(listOf("com.target", "com.target,,user999"), snapshot.customAppsOrder)
+    }
 }
 
 /** 只实现 ConfigBackup.apply 用到的 SharedPreferences/Editor 面。 */

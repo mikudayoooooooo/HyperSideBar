@@ -74,13 +74,17 @@ import com.lsp.hypersidebar.prefs.PrefsFiles
 import com.lsp.hypersidebar.theme.HyperSidebarTheme
 import com.lsp.hypersidebar.theme.ThemeModes
 import com.lsp.hypersidebar.ui.fan.ACTION_FAN_LAUNCH
+import com.lsp.hypersidebar.util.AppCatalog
+import com.lsp.hypersidebar.util.AppEntry
 import com.lsp.hypersidebar.util.AppIconCache
 import com.lsp.hypersidebar.util.AppMetaCache
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.DataLoader
 import com.lsp.hypersidebar.util.IconLoadPolicy
 import com.lsp.hypersidebar.util.RemotePrefsBridge
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.HLog
+import com.lsp.hypersidebar.util.XSpaceIconResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -178,20 +182,23 @@ class AllAppsActivity : ComponentActivity() {
                     prefs = remotePrefs ?: fallbackPrefs,
                     prefsIsFallback = remotePrefs == null,
                     initialSuggestions = suggestions,
-                    onLaunch = { pkg ->
+                    onLaunch = { key ->
                         // 打开目标一律经 :ui 中继（特权进程才能算小窗 options 并
                         // startActivityAsUser）；本进程直启必降级全屏（blocklist）
                         runCatching {
                             Intent(ACTION_FAN_LAUNCH).apply {
                                 setPackage(HostPackages.UI_HOST)
-                                putExtra(PrefKeys.FAN_EXTRA_PKG, pkg)
+                                putExtra(PrefKeys.FAN_EXTRA_PKG, key.packageName)
+                                if (key.userId != AppKey.MAIN_USER_ID) {
+                                    putExtra(PrefKeys.FAN_EXTRA_USER_ID, key.userId)
+                                }
                                 // source 三跳第三跳：回传呼出时冻结的前台应用到记录点
                                 frozenSource?.let { putExtra(PrefKeys.FAN_EXTRA_SOURCE, it) }
                                 // 跨进程防伪令牌（:ui 侧 FreeformRelayHook 校验）
                                 RelayToken.attach(this, launchToken ?: RelayToken.current())
                             }.let { applicationContext.sendBroadcast(it) }
                         }.onFailure {
-                            Toast.makeText(this, "启动失败：$pkg", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "启动失败：${key.wire}", Toast.LENGTH_SHORT).show()
                         }
                         // PRD：从"全部应用"打开目标小窗后，列表小窗自动关闭。
                         // finishAndRemoveTask 兜底：面板已配独立 taskAffinity（正常 finish
@@ -276,17 +283,17 @@ private fun letterFor(label: String): String {
     return if (first in 'A'..'Z') first.toString() else "#"
 }
 
-private data class LetterGroup(val letter: String, val items: List<Pair<String, String>>) // pkg to label
+internal data class LetterGroup(val letter: String, val items: List<AppEntry>)
 
-private sealed class GridEntry {
+internal sealed class GridEntry {
     abstract val key: String
     /** isFixed：固定区标题不是字母分组，不进字母索引（2026-11-03 起不再靠文案判断）。 */
     data class Header(val text: String, val isFixed: Boolean = false) : GridEntry() {
         override val key: String = "h:$text"
     }
-    /** section：同 pkg 可能在"已添加"与字母组重复出现，key 带分区前缀防撞（LazyGrid key 必须唯一） */
-    data class App(val pkg: String, val label: String, val section: String) : GridEntry() {
-        override val key: String = "$section:$pkg"
+    /** section：同一 AppKey 可能在"已添加"与字母组重复出现，key 带分区前缀防撞。 */
+    data class App(val appKey: AppKey, val label: String, val section: String) : GridEntry() {
+        override val key: String = AppCatalog.stableKey(section, appKey)
     }
 }
 
@@ -295,12 +302,13 @@ private fun AllAppsScreen(
     prefs: SharedPreferences,
     prefsIsFallback: Boolean,
     initialSuggestions: List<String>?,
-    onLaunch: (String) -> Unit
+    onLaunch: (AppKey) -> Unit
 ) {
     val context = LocalContext.current
-    var allPkgs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var allKeys by remember { mutableStateOf<List<AppKey>?>(null) }
     var entries by remember { mutableStateOf<List<GridEntry>>(emptyList()) }
     var hasFixedApps by remember { mutableStateOf(false) }
+    var assemblyComplete by remember { mutableStateOf(false) }
 
     // ===== 加载三态（迭代六 §11.4）：加载中（骨架屏）/ 空 / 失败可重试 =====
     // Loading=数据未到（骨架占位，区别于黑屏）；Error=等待超时且无任何数据（缓存/
@@ -308,8 +316,8 @@ private fun AllAppsScreen(
     // 时列表非空，不会落 Empty）。retryKey 变化重跑加载 effect。
     var retryKey by remember { mutableStateOf(0) }
     var loadFailed by remember { mutableStateOf(false) }
-    // entries 非空即视为加载完成（组装 effect 是数据的最终出口）
-    val loaded = entries.isNotEmpty() || hasFixedApps
+    // 组装 effect 是数据的最终出口；合法空清单也要等组装完成后再落空态。
+    val loaded = assemblyComplete || entries.isNotEmpty() || hasFixedApps
 
     // 全部应用：优先用 ：ui 经 intent 传入的列表（首帧可显）。A4 冷启动 hydrate：
     // extras 缺失（:ui 冷进程缓存空，>5s 空窗来源）时先灌 remotePrefs 缓存
@@ -317,11 +325,12 @@ private fun AllAppsScreen(
     // 立即出列表，等待循环只负责新数据覆盖；extras 齐全时后台写回保鲜。
     // 模块进程被 hidden API blocklist 拒绝，DataLoader 只是最后兜底（大概率空）
     LaunchedEffect(prefs, initialSuggestions, retryKey) {
-        if (!initialSuggestions.isNullOrEmpty()) {
-            allPkgs = initialSuggestions
+        if (initialSuggestions != null) {
+            val keys = AppCatalog.parseKeys(initialSuggestions)
+            allKeys = keys
             // 后台写回保鲜：内容没变不写（AllApps 高频打开，实际写盘趋近于零）
             withContext(Dispatchers.IO) {
-                val json = org.json.JSONArray(initialSuggestions).toString()
+                val json = org.json.JSONArray(keys.map { it.wire }).toString()
                 val current = runCatching { prefs.getString(PrefKeys.CACHED_SUGGESTIONS, null) }.getOrNull()
                 if (current != json) {
                     runCatching {
@@ -337,24 +346,29 @@ private fun AllAppsScreen(
                     val arr = org.json.JSONArray(json)
                     (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
                 }
-            }.getOrNull().orEmpty()
-            if (cached.isNotEmpty()) {
-                allPkgs = cached
+            }.getOrNull()
+            if (cached != null) {
+                allKeys = AppCatalog.parseKeys(cached)
             }
-            // 2) 最后兜底 DataLoader（模块进程反射被 hidden API blocklist 拒绝 ⇒ 恒空）。
-            //    2026-10-30：删掉原来的 1.5s、每 250ms 一次的等待循环——那条路在本进程
-            //    从来没成功过，冷开白等最多 1.5s，还会让 loadFailed 三态延迟落定。
-            val list = DataLoader.loadApps(context)
-            if (list.isNotEmpty()) {
-                allPkgs = list
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        prefs.edit().putString(PrefKeys.CACHED_SUGGESTIONS, org.json.JSONArray(list).toString()).apply()
+            // 2) 缓存缺失时才最后兜底 DataLoader；已有缓存（含合法空）不允许被 ROM
+            //    user0 fallback 覆盖。模块进程反射被 hidden API blocklist 拒绝，通常为空。
+            if (cached == null) {
+                val list = DataLoader.loadAppsOrNull(context)
+                if (list != null) {
+                    val keys = AppCatalog.parseKeys(list)
+                    allKeys = keys
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            prefs.edit().putString(
+                                PrefKeys.CACHED_SUGGESTIONS,
+                                org.json.JSONArray(keys.map { it.wire }).toString()
+                            ).apply()
+                        }
                     }
                 }
             }
-            // 3) 全部落空且无缓存：allPkgs 保持空 → 空态文案兜底
-            else if (allPkgs.isEmpty()) {
+            // 3) 全部落空且无缓存：allKeys 保持 null → 失败态文案兜底
+            else if (allKeys == null) {
                 // §11.4：无任何数据（缓存/extras 全空）→ 显式失败态
                 //（固定应用也空才算失败——有固定区时列表仍可用）
                 loadFailed = true
@@ -366,13 +380,15 @@ private fun AllAppsScreen(
     // 全部离开主线程（此前 label 回填帧在主线程整段分组，219 项转写卡一帧），
     // 主线程只收最终 entries。
     // 2026-10-30：key 从 `prefs` 实例改成 `prefsIsFallback` 布尔 —— remotePrefs 绑定完成会换
-    // prefs 对象（并连带 allPkgs 重设），旧 key 让本 effect 连环重启（代码原注释实测 3 次、
+    // prefs 对象（并连带 allKeys 重设），旧 key 让本 effect 连环重启（代码原注释实测 3 次、
     // 冷组装 769ms 被顶到 1376ms）。现在绑定只触发**一次**重跑（布尔翻转），数据到达也不再重启。
     // 固定区分组标题走资源（2026-11-03）：此前是硬编码字面量，且 letterOffsets 靠
     // 这个字面量做字符串比较——改文案会静默破坏字母索引，现改为结构标记 isFixed。
     val addedHeader = stringResource(R.string.all_apps_added_header)
-    LaunchedEffect(allPkgs, prefsIsFallback) {
-        val pkgs = allPkgs
+    LaunchedEffect(allKeys, prefsIsFallback) {
+        assemblyComplete = false
+        val keys = allKeys.orEmpty()
+        val hasSnapshot = allKeys != null
         val t0 = System.currentTimeMillis()
         // 主线程不再读 prefs / 碰 PM：固定区与顺序键都在 IO 里读（私有 prefs 的首次 XML 解析
         // 也是毫秒级，放主线程没有必要）
@@ -380,15 +396,20 @@ private fun AllAppsScreen(
         val meta = withContext(Dispatchers.IO) {
             val fixed = runCatching {
                 prefs.getStringSet(PrefKeys.CUSTOM_APPS, emptySet()).orEmpty()
+                    .map { AppKey.normalize(it) }
+                    .toSet()
             }.getOrDefault(emptySet())
             // D7 诊断：prefs 实例来源 + fixed 实读数量（绑定切换前后各一条）
-            Log.i(TAG, "assemble: prefsIsFallback=$prefsIsFallback, fixed=${fixed.size}, allPkgs=${pkgs.size}")
-            if (pkgs.isEmpty() && fixed.isEmpty()) return@withContext null
+            Log.i(TAG, "assemble: prefsIsFallback=$prefsIsFallback, fixed=${fixed.size}, allKeys=${keys.size}")
+            if (!hasSnapshot && keys.isEmpty() && fixed.isEmpty()) return@withContext null
             // 固定区按用户拖动排序展示（§2.4），无序键时按 label 字母序兜底
             val fixedOrder = runCatching {
                 prefs.getString(PrefKeys.CUSTOM_APPS_ORDER, null)?.let { s ->
                     val arr = org.json.JSONArray(s)
                     (0 until arr.length()).map { arr.optString(it) }
+                        .filter { it.isNotBlank() }
+                        .map { AppKey.normalize(it) }
+                        .distinct()
                 }
             }.getOrNull() ?: emptyList()
             // 冷启动盘灌：上次会话的 label 快照先顶住，miss 才回 PM（实测冷组装 769ms 的主构成）
@@ -398,8 +419,10 @@ private fun AllAppsScreen(
             val knownLetters = SectionLetterCache.snapshot()
             // ===== 第一段：只用缓存/盘灌 label（零 binder）先出一版 =====
             // 旧实现等全量 PM label 回来才发布 entries，骨架屏因此要挡到整表组装完。
-            val peeked = (pkgs + fixed).distinct().associateWith { AppMetaCache.peek(it) ?: it }
-            val built = buildEntries(pkgs, sortFixed(fixed, fixedOrder, peeked), peeked, addedHeader, knownLetters)
+            val fixedKeys = AppCatalog.parseKeys(fixed)
+            val targetPackages = (keys + fixedKeys).map { it.packageName }.distinct()
+            val peeked = targetPackages.associateWith { AppMetaCache.peek(it) ?: it }
+            val built = buildEntries(keys, sortFixed(fixed, fixedOrder, peeked), peeked, addedHeader, knownLetters)
             SectionLetterCache.persist(context, built.newLetters)
             if (built.newLetters.isNotEmpty()) {
                 Log.w(TAG, "section letters computed: ${built.newLetters.size} (known=${knownLetters.size})")
@@ -421,7 +444,7 @@ private fun AllAppsScreen(
         val result = withContext(Dispatchers.IO) {
             // 绑定/数据到达窗口内本 effect 会连环重启（实测 3 次）：被取消的跑次逐包
             // ensureActive 立即终止，避免多份冷 PM label 循环并发互抢（769ms 被顶到 1376ms）
-            val targets = (pkgs + fixed).distinct()
+            val targets = (keys + AppCatalog.parseKeys(fixed)).map { it.packageName }.distinct()
             // 一次 getInstalledApplications 批量取标签，替代 219 次逐包 PM binder（2026-11-05）
             AppMetaCache.warmAll(context, targets)
             val fetched = mutableMapOf<String, String>()
@@ -431,7 +454,7 @@ private fun AllAppsScreen(
             }
             labels = fetched
             val knownLetters = SectionLetterCache.snapshot()
-            val built = buildEntries(pkgs, sortFixed(fixed, fixedOrder, fetched), fetched, addedHeader, knownLetters)
+            val built = buildEntries(keys, sortFixed(fixed, fixedOrder, fetched), fetched, addedHeader, knownLetters)
             SectionLetterCache.persist(context, built.newLetters)
             if (built.newLetters.isNotEmpty()) {
                 Log.w(TAG, "section letters computed: ${built.newLetters.size} (known=${knownLetters.size})")
@@ -439,6 +462,7 @@ private fun AllAppsScreen(
             built
         }
         entries = result.entries
+        assemblyComplete = true
         val cost2 = System.currentTimeMillis() - t0
         Log.i(TAG, "assemble done: entries=${result.entries.size} cost=${cost2}ms")
         if (cost2 >= 800) Log.w(TAG, "assemble done SLOW: entries=${result.entries.size} cost=${cost2}ms")
@@ -451,8 +475,8 @@ private fun AllAppsScreen(
                 val p = context.getSharedPreferences(PREFS_NAME, android.content.Context.MODE_PRIVATE)
                 val editor = p.edit()
                 var dirty = false
-                val sugJson = org.json.JSONArray(pkgs).toString()
-                if (pkgs.isNotEmpty() && p.getString(PrefKeys.CACHED_SUGGESTIONS, null) != sugJson) {
+                val sugJson = org.json.JSONArray(keys.map { it.wire }).toString()
+                if (hasSnapshot && p.getString(PrefKeys.CACHED_SUGGESTIONS, null) != sugJson) {
                     editor.putString(PrefKeys.CACHED_SUGGESTIONS, sugJson); dirty = true
                 }
                 if (p.getStringSet(PrefKeys.CUSTOM_APPS, null) != fixed) {
@@ -477,7 +501,7 @@ private fun AllAppsScreen(
         val first = entries.asSequence()
             .filterIsInstance<GridEntry.App>()
             .take(IconLoadPolicy.FIRST_SCREEN_MAX)
-            .map { it.pkg }
+            .map { it.appKey }
             .toList()
         AppIconCache.preload(context, first)
     }
@@ -555,8 +579,8 @@ private fun AllAppsScreen(
                                 .fillMaxWidth()
                                 .padding(horizontal = 20.dp, vertical = 6.dp)
                         )
-                        is GridEntry.App -> AppTile(entry.pkg, entry.label, entry.section) {
-                            onLaunch(entry.pkg)
+                        is GridEntry.App -> AppTile(entry.appKey, entry.label, entry.section) {
+                            onLaunch(entry.appKey)
                         }
                     }
                 }
@@ -757,16 +781,30 @@ private fun SkeletonGrid(modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun AppTile(pkg: String, label: String, section: String, onClick: () -> Unit) {    val context = LocalContext.current
+private fun AppTile(appKey: AppKey, label: String, section: String, onClick: () -> Unit) {
+    val context = LocalContext.current
     // 图标异步加载（1C P1，滑动卡顿主因修复）：此前 remember(pkg) 在主线程组合期
     // 同步做 PM binder + 128px 解码，LazyGrid 滑出即弃、回滑重拉。改为：缓存命中
     // 同帧即显；miss 先显字母占位，IO 线程加载后提交——主线程组合路径零 binder
-    var bitmap by remember(section, pkg) { mutableStateOf(AppIconCache.peek(pkg)) }
-    LaunchedEffect(section, pkg) {
+    var bitmap by remember(section, appKey) { mutableStateOf(AppIconCache.peek(appKey)) }
+    LaunchedEffect(section, appKey) {
         if (bitmap == null) {
-            val loaded = AppIconCache.load(context, pkg)
+            val loaded = AppIconCache.load(context, appKey)
             if (loaded != null) bitmap = loaded
         }
+    }
+    val visibleLabel = if (
+        appKey.userId != AppKey.MAIN_USER_ID &&
+        XSpaceIconResolver.degraded(appKey.packageName, appKey.userId)
+    ) {
+        label + stringResource(R.string.app_xspace_suffix)
+    } else {
+        label
+    }
+    val accessibilityLabel = if (appKey.userId != AppKey.MAIN_USER_ID) {
+        stringResource(R.string.app_xspace_a11y, label)
+    } else {
+        label
     }
     // Painter 随位图记忆化：否则每次重组（含同位图）都重建 BitmapPainter/asImageBitmap
     val painter = remember(bitmap) { bitmap?.let { BitmapPainter(it.asImageBitmap()) } }
@@ -795,7 +833,7 @@ private fun AppTile(pkg: String, label: String, section: String, onClick: () -> 
             if (painter != null) {
                 Image(
                     painter = painter,
-                    contentDescription = label,
+                    contentDescription = accessibilityLabel,
                     modifier = Modifier.size(TILE_ICON)
                 )
             } else {
@@ -811,7 +849,7 @@ private fun AppTile(pkg: String, label: String, section: String, onClick: () -> 
             }
         }
         Text(
-            label,
+            visibleLabel,
             style = MiuixTheme.textStyles.footnote2,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -822,47 +860,63 @@ private fun AppTile(pkg: String, label: String, section: String, onClick: () -> 
 }
 
 /** 网格扁平条目组装（IO 线程调用）：header 占满整行，应用为磁贴。 */
-private data class BuiltEntries(
+internal data class BuiltEntries(
     val entries: List<GridEntry>,
     /** 本次新算出的 label→首字母（供 [SectionLetterCache] 落盘）。 */
     val newLetters: Map<String, String>
 )
 
-private fun buildEntries(
-    allPkgs: List<String>,
-    fixed: List<Pair<String, String>>,
+internal fun buildEntries(
+    allKeys: List<AppKey>,
+    fixed: List<AppEntry>,
     labels: Map<String, String>,
     fixedHeader: String,
     knownLetters: Map<String, String>
 ): BuiltEntries {
     val (groups, newLetters) = buildGroups(
-        allPkgs.map { it to (labels[it] ?: it) },
+        allKeys.map { key ->
+            AppEntry(
+                key = key,
+                label = labels[key.packageName] ?: key.packageName,
+                isSystem = false
+            )
+        },
         knownLetters
     )
     val entries = buildList {
         if (fixed.isNotEmpty()) {
             add(GridEntry.Header(fixedHeader, isFixed = true))
-            fixed.forEach { add(GridEntry.App(it.first, it.second, "fixed")) }
+            fixed.forEach { add(GridEntry.App(it.key, it.label, "fixed")) }
         }
         groups.forEach { g ->
             add(GridEntry.Header(g.letter))
-            g.items.forEach { add(GridEntry.App(it.first, it.second, "all")) }
+            g.items.forEach { add(GridEntry.App(it.key, it.label, "all")) }
         }
     }
     return BuiltEntries(entries, newLetters)
 }
 
 /** 固定区按用户拖动顺序排序，未在顺序表里的排后面（两段发布共用同一规则）。 */
-private fun sortFixed(
+internal fun sortFixed(
     fixed: Set<String>,
     order: List<String>,
     labels: Map<String, String>
-): List<Pair<String, String>> = fixed
-    .sortedBy { pkg -> order.indexOf(pkg).let { if (it >= 0) it else Int.MAX_VALUE } }
-    .map { it to (labels[it] ?: it) }
+): List<AppEntry> {
+    val orderIndex = order.map { AppKey.normalize(it) }.distinct()
+        .withIndex()
+        .associate { it.value to it.index }
+    return AppCatalog.parseKeys(fixed)
+        .map { key -> AppEntry(key = key, label = labels[key.packageName] ?: key.packageName, isSystem = false) }
+        .sortedWith(
+            compareBy<AppEntry> { orderIndex[it.key.wire] ?: Int.MAX_VALUE }
+                .thenBy { it.label.lowercase(Locale.ROOT) }
+                .thenBy { it.key.userId }
+                .thenBy { it.key.packageName }
+        )
+}
 
-private fun buildGroups(
-    items: List<Pair<String, String>>,
+internal fun buildGroups(
+    items: List<AppEntry>,
     knownLetters: Map<String, String>
 ): Pair<List<LetterGroup>, Map<String, String>> {
     // letterFor 是 ICU 转写（首字符 → 字母）：旧实现把它放进 groupBy **和**排序比较器里，
@@ -871,7 +925,7 @@ private fun buildGroups(
     val letterOf = HashMap<String, String>(items.size * 2)
     val newLetters = HashMap<String, String>()
     items.forEach { item ->
-        val label = item.second
+        val label = item.label
         if (letterOf.containsKey(label)) return@forEach
         val known = knownLetters[label]
         if (known != null) {
@@ -883,16 +937,17 @@ private fun buildGroups(
         }
     }
     val groups = items
-        .groupBy { letterOf.getValue(it.second) }
+        .groupBy { letterOf.getValue(it.label) }
         .toSortedMap(compareBy({ it == "#" }, { it }))
         .map { (letter, list) ->
-            // 排序键同样预计算（lowercase 每次比较都分配一份新串）
-            val decorated = list.map { it to (letterOf.getValue(it.second) to it.second.lowercase(Locale.ROOT)) }
+            // 基础 label → userId → packageName；主/双开同 label 时相邻且 user 0 在前。
             LetterGroup(
                 letter,
-                decorated
-                    .sortedWith(compareBy({ it.second.first == "#" }, { it.second.second }))
-                    .map { it.first }
+                list.sortedWith(
+                    compareBy<AppEntry> { it.label.lowercase(Locale.ROOT) }
+                        .thenBy { it.key.userId }
+                        .thenBy { it.key.packageName }
+                )
             )
         }
     return groups to newLetters

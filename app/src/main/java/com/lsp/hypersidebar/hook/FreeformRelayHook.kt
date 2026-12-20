@@ -5,13 +5,18 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.ResolveInfo
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.ui.fan.ACTION_FAN_LAUNCH
+import com.lsp.hypersidebar.util.AppCatalog
+import com.lsp.hypersidebar.util.AppKey
+import com.lsp.hypersidebar.util.DataLoader
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.Trace
+import com.lsp.hypersidebar.util.XSpaceIconResolver
 import io.github.kyuubiran.ezxhelper.core.finder.MethodFinder
 import io.github.kyuubiran.ezxhelper.xposed.dsl.HookFactory.`-Static`.createAfterHook
 import org.json.JSONObject
@@ -200,20 +205,48 @@ class FreeformRelayHook(
                         if (isOrderedBroadcast) resultCode = PrefKeys.PROBE_CODE_TOKEN_MISMATCH
                         return
                     }
-                    // 固定应用选择页准入列表请求（设置页 ← :ui，探针同款有序广播信道）：
-                    // resultExtras 回带 DataLoader 缓存（同步读，陈旧即触发后台刷新，不阻塞
-                    // 应答）。模块进程被 blocklist 拒绝调 getFreeformSuggestionList，只能
-                    // 向本进程（:ui，特权宿主）要；空列表也照答（模块侧空判定自行兜底）
+                    // 统一清单请求（设置页 ← :ui）：ROM 准入集合与 XSpace 可启动集合求交，
+                    // 同步构建 C 后回带。模块进程被 hidden API blocklist 拒绝，只能向
+                    // 本进程（:ui，特权宿主）要；合法空与查询失败用不同 resultCode 区分。
                     if (intent.action == PrefKeys.ACTION_REQUEST_SUGGESTIONS) {
                         if (isOrderedBroadcast) {
-                            resultCode = 1
+                            resultCode = PrefKeys.SUGGESTION_CODE_DEAD
                             resultData = null
+                            val expected = RelayToken.read(remotePrefs)
+                            if (expected.isNullOrEmpty() || !RelayToken.verifyFan(intent, expected)) {
+                                HLog.w(TAG, "catalog request rejected: relay token unavailable/mismatch")
+                                return
+                            }
+                            val started = android.os.SystemClock.elapsedRealtime()
+                            val catalog = runCatching {
+                                val romApps = DataLoader.loadRomBaseApps(ctx)
+                                val xSpaceApps = loadXSpaceLaunchablePackages(ctx)
+                                AppCatalog.build(romApps, xSpaceApps)
+                            }.onFailure {
+                                HLog.w(TAG, "catalog build failed: ${it.javaClass.simpleName}: ${it.message}")
+                            }.getOrNull()
+                            if (catalog == null) {
+                                resultCode = PrefKeys.SUGGESTION_CODE_DEAD
+                                return
+                            }
+                            resultCode = if (catalog.isEmpty()) {
+                                PrefKeys.SUGGESTION_CODE_EMPTY
+                            } else {
+                                PrefKeys.SUGGESTION_CODE_OK
+                            }
                             setResultExtras(android.os.Bundle().apply {
                                 putStringArrayList(
                                     PrefKeys.EXTRA_SUGGESTION_LIST,
-                                    ArrayList(com.lsp.hypersidebar.util.DataLoader.loadApps(ctx))
+                                    ArrayList(catalog.map { it.wire })
                                 )
                             })
+                            val user0 = catalog.count { it.userId == AppKey.CURRENT_USER_ID }
+                            val user999 = catalog.count { it.userId == AppKey.XSPACE_USER_ID }
+                            HLog.i(
+                                TAG,
+                                "catalog keys=${catalog.size} user0=$user0 user999=$user999 " +
+                                    "cost=${android.os.SystemClock.elapsedRealtime() - started}ms"
+                            )
                         }
                         return
                     }
@@ -264,8 +297,17 @@ class FreeformRelayHook(
                         intent.getStringExtra(PrefKeys.FAN_EXTRA_PKG) != null -> {
                             val pkg = intent.getStringExtra(PrefKeys.FAN_EXTRA_PKG) ?: return
                             val source = intent.getStringExtra(PrefKeys.FAN_EXTRA_SOURCE)
-                            HLog.i(TAG, "[${trace ?: "-"}] relay: freeform pkg=$pkg src=${source ?: "-"}")
-                            strategy.launchFreeform(ctx, pkg, source)
+                            val userId = intent.getIntExtra(PrefKeys.FAN_EXTRA_USER_ID, AppKey.CURRENT_USER_ID)
+                            if (userId !in AppKey.SUPPORTED_USER_IDS) {
+                                HLog.w(TAG, "relay: reject unsupported userId=$userId pkg=$pkg")
+                                if (isOrderedBroadcast) resultCode = PrefKeys.PROBE_CODE_DEAD
+                                return
+                            }
+                            HLog.i(
+                                TAG,
+                                "[${trace ?: "-"}] relay: freeform pkg=$pkg user=$userId src=${source ?: "-"}"
+                            )
+                            strategy.launchFreeform(ctx, pkg, source, userId)
                         }
                     }
                 }
@@ -313,6 +355,37 @@ class FreeformRelayHook(
         } catch (e: Throwable) {
             HLog.e(TAG, "receiver registration failed: ${e.message}", e)
         }
+    }
+
+    /**
+     * XSpace user 999 的可启动包集合。反射能力缺失时仍直接查询 999；查询被拒/抛异常
+     * 向上交给调用方返回 code 0，避免把失败伪装成合法空清单。
+     */
+    private fun loadXSpaceLaunchablePackages(ctx: Context): Set<String> {
+        val xspaceFlag = runCatching {
+            val cls = Class.forName(XSpaceIconResolver.CLASS_NAME)
+            cls.getMethod("isXSpaceUserId", Int::class.javaPrimitiveType)
+                .invoke(null, AppKey.XSPACE_USER_ID) as? Boolean
+        }.onFailure {
+            HLog.w(TAG, "XSpace user probe unavailable, direct query still attempted: ${it.message}")
+        }.getOrNull()
+        if (xspaceFlag == false) {
+            HLog.i(TAG, "XSpace user probe=false, skip user999 query")
+            return emptySet()
+        }
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val method = ctx.packageManager.javaClass.getMethod(
+            "queryIntentActivitiesAsUser",
+            Intent::class.java,
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType
+        )
+        @Suppress("UNCHECKED_CAST")
+        val resolved = method.invoke(ctx.packageManager, intent, 0, AppKey.XSPACE_USER_ID) as? List<ResolveInfo>
+            ?: throw IllegalStateException("queryIntentActivitiesAsUser returned ${method.returnType}")
+        return resolved.mapNotNull { it.activityInfo?.packageName }.filter { it.isNotBlank() }.toSet()
     }
 
     /**

@@ -85,4 +85,43 @@ class ContextLaunchLogTest {
         val log = mapOf("s" to mapOf("t" to listOf(1L, 2L)))
         assertEquals(mapOf("s" to mapOf("t" to 2)), ContextLaunchLog.countsAll(log))
     }
+
+    @Test
+    fun `target is stored as wire key and main clone counts stay separate`() {
+        var log = emptyMap<String, Map<String, List<Long>>>()
+        log = ContextLaunchLog.append(log, "src", "com.target", now)
+        log = ContextLaunchLog.append(log, "src", "com.target,,user999", now + 1)
+        log = ContextLaunchLog.append(log, "src", "com.target,,user0", now + 2)
+
+        assertEquals(
+            mapOf("com.target" to 2, "com.target,,user999" to 1),
+            ContextLaunchLog.counts(log, "src")
+        )
+    }
+
+    @Test
+    fun `legacy bare target is read as user zero`() {
+        val log = ContextLaunchLog.parse("""{"src":{"com.target":[1,2]}}""")
+        assertEquals(mapOf("com.target" to 2), ContextLaunchLog.counts(log, "src"))
+    }
+
+    @Test
+    fun `normalization happens before self target check`() {
+        val log = mapOf("s" to mapOf("t" to listOf(1L)))
+        assertEquals(log, ContextLaunchLog.append(log, "com.target", "com.target,,user0", now))
+
+        val dual = ContextLaunchLog.append(log, "com.target", "com.target,,user999", now)
+        assertEquals(listOf(now), dual["com.target"]!!["com.target,,user999"])
+    }
+
+    @Test
+    fun `parse merges legacy noncanonical user zero into bare target`() {
+        val log = ContextLaunchLog.parse(
+            """{"src":{"com.target":[1],"com.target,,user0":[2],"com.target,,user999":[3]}}"""
+        )
+        assertEquals(
+            mapOf("com.target" to 2, "com.target,,user999" to 1),
+            ContextLaunchLog.counts(log, "src")
+        )
+    }
 }

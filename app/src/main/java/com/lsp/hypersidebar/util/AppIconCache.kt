@@ -32,13 +32,21 @@ internal object IconLoadPolicy {
             .distinct()
             .take(max.coerceAtLeast(0))
             .toList()
+
+    /** 双开 v2：主/双开按 AppKey 去重，不能 collapse 成裸包名。 */
+    fun firstScreenKeys(keys: List<AppKey>, max: Int = FIRST_SCREEN_MAX): List<AppKey> =
+        keys.asSequence()
+            .filter { it.packageName.isNotBlank() }
+            .distinct()
+            .take(max.coerceAtLeast(0))
+            .toList()
 }
 
 /**
- * 应用图标缓存（pkg → 128px Bitmap，进程级 LruCache）。
+ * 应用图标缓存（AppKey → 128px Bitmap，进程级 LruCache）。
  *
  * 2026-11-05 重构（高速滑动卡顿）：
- * - `load` 改 suspend：同包并发用 [CompletableDeferred] 合流，等待者只挂起协程，
+ * - `load` 改 suspend：同 AppKey 并发用 [CompletableDeferred] 合流，等待者只挂起协程，
  *   不再用 `FutureTask.get()` 阻塞 IO 线程；
  * - 可见磁贴与预灌分两条有界通道（2 线程 / 1 线程），预灌不会把滚动请求堵在队列后面；
  * - `preload` 只灌首屏（[IconLoadPolicy.FIRST_SCREEN_MAX]），其余按需。
@@ -49,7 +57,7 @@ object AppIconCache {
     private const val ICON_SIZE_PX = 128
     private const val VISIBLE_THREADS = 4
 
-    private val cache = LruCache<String, Bitmap>(MAX_ENTRIES)
+    private val cache = LruCache<AppKey, Bitmap>(MAX_ENTRIES)
 
     private val visibleExecutor = Executors.newFixedThreadPool(VISIBLE_THREADS) { r ->
         Thread(r, "AppIconVisible").apply { isDaemon = true }
@@ -69,78 +77,91 @@ object AppIconCache {
 
     @Volatile private var released = false
 
-    /** 进行中的解码任务（single-flight）：同包同一时刻只解码一次。 */
-    private val inflight = ConcurrentHashMap<String, CompletableDeferred<Bitmap?>>()
+    /** 进行中的解码任务（single-flight）：同 AppKey 同一时刻只解码一次。 */
+    private val inflight = ConcurrentHashMap<AppKey, CompletableDeferred<Bitmap?>>()
 
     /** 仅查缓存，不触发 binder（主线程组合路径用）。 */
-    fun peek(pkg: String): Bitmap? = cache.get(pkg)
+    fun peek(key: AppKey): Bitmap? = cache.get(key)
+
+    /** 旧裸包名入口规范化为 user 0。 */
+    fun peek(pkg: String): Bitmap? = peek(AppKey.parse(pkg))
 
     /**
-     * 查缓存 + miss 时异步解码；同包并发自动合流。
+     * 查缓存 + miss 时异步解码；同 AppKey 并发自动合流。
      * 必须在协程中调用（等待时不占线程）。
      */
-    suspend fun load(context: Context, pkg: String): Bitmap? =
-        loadOn(context.applicationContext ?: context, pkg, visibleDispatcher)
+    suspend fun load(context: Context, key: AppKey): Bitmap? =
+        loadOn(context.applicationContext ?: context, key, visibleDispatcher)
+
+    /** 旧裸包名入口规范化为 user 0。 */
+    suspend fun load(context: Context, pkg: String): Bitmap? = load(context, AppKey.parse(pkg))
 
     private suspend fun loadOn(
         context: Context,
-        pkg: String,
+        key: AppKey,
         dispatcher: CoroutineDispatcher
     ): Bitmap? {
-        cache.get(pkg)?.let { return it }
+        cache.get(key)?.let { return it }
         if (released) return null
 
         val mine = CompletableDeferred<Bitmap?>()
-        val existing = inflight.putIfAbsent(pkg, mine)
+        val existing = inflight.putIfAbsent(key, mine)
         if (existing != null) return existing.await()
 
         val job = runCatching {
             scope.launch(dispatcher) {
-                val bitmap = runCatching { decode(context, pkg) }.getOrNull()
+                val bitmap = runCatching { decode(context, key) }.getOrNull()
                 mine.complete(bitmap)
-                inflight.remove(pkg, mine)
+                inflight.remove(key, mine)
             }
         }.getOrNull()
         if (job == null) {
-            inflight.remove(pkg, mine)
+            inflight.remove(key, mine)
             mine.complete(null)
         }
         return mine.await()
     }
 
     /** 真正干活的那一段（不进 inflight 表，避免自等）。 */
-    private fun decode(context: Context, pkg: String): Bitmap? {
-        cache.get(pkg)?.let { return it }
+    private fun decode(context: Context, key: AppKey): Bitmap? {
+        cache.get(key)?.let { return it }
         val bitmap = runCatching {
-            context.packageManager.getApplicationIcon(pkg).toBitmap(ICON_SIZE_PX, ICON_SIZE_PX)
+            val drawable = XSpaceIconResolver.resolve(context, key.packageName, key.userId)
+            drawable?.toBitmap(ICON_SIZE_PX, ICON_SIZE_PX)
         }.onFailure {
-            HLog.w(TAG, "icon load failed: $pkg (${it.javaClass.simpleName}: ${it.message})")
+            HLog.w(TAG, "icon load failed: ${key.wire} (${it.javaClass.simpleName}: ${it.message})")
         }.getOrNull()
-        if (bitmap != null) cache.put(pkg, bitmap)
+        if (bitmap != null) cache.put(key, bitmap)
         return bitmap
     }
 
     /**
-     * 首屏预灌（后台低优先级通道）。`pkgs` 会被截到 [IconLoadPolicy.FIRST_SCREEN_MAX]；
+     * 首屏预灌（后台低优先级通道）。`keys` 会被截到 [IconLoadPolicy.FIRST_SCREEN_MAX]；
      * 面板传入全量列表时也只预灌首屏，其余交给磁贴按需加载。
      */
-    fun preload(context: Context, pkgs: List<String>) {
-        if (released || pkgs.isEmpty()) return
+    fun preload(context: Context, keys: List<AppKey>) {
+        if (released || keys.isEmpty()) return
         val appCtx = context.applicationContext ?: context
-        val targets = IconLoadPolicy.firstScreen(pkgs)
+        val targets = IconLoadPolicy.firstScreenKeys(keys)
         if (targets.isEmpty()) return
 
         val t0 = SystemClock.elapsedRealtime()
         runCatching {
             scope.launch(preloadDispatcher) {
-                targets.forEach { pkg ->
-                    runCatching { loadOn(appCtx, pkg, preloadDispatcher) }
+                targets.forEach { key ->
+                    runCatching { loadOn(appCtx, key, preloadDispatcher) }
                 }
                 val cost = SystemClock.elapsedRealtime() - t0
                 val msg = "preload: ${targets.size} icons in ${cost}ms (cap=${IconLoadPolicy.FIRST_SCREEN_MAX})"
                 if (cost >= 1000) HLog.w(TAG, "preload slow: $msg") else HLog.i(TAG, msg)
             }
         }.onFailure { HLog.w(TAG, "preload enqueue failed: ${it.message}") }
+    }
+
+    /** 旧裸包名入口规范化为 user 0；Collection 重载避免 List<AppKey> 的 JVM 签名冲突。 */
+    fun preload(context: Context, pkgs: Collection<String>) {
+        if (released || pkgs.isEmpty()) return
+        preload(context, pkgs.map { AppKey.parse(it) })
     }
 
     /**

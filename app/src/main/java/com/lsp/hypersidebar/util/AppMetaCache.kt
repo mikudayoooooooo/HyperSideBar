@@ -31,20 +31,25 @@ object AppMetaCache {
      * AllApps 用它做"先出列表、后补标签"的第一段发布（2026-10-31）：整表等 PM 回来才有
      * 内容可看是首屏慢的主因；miss 的项先显示包名，第二段再覆盖。
      */
-    fun peek(pkg: String): String? = labels.get(pkg) ?: diskLabels?.get(pkg)
+    fun peek(pkg: String?): String? {
+        val packageName = normalizePackage(pkg)
+        return labels.get(packageName) ?: diskLabels?.get(packageName)
+    }
 
-    fun label(context: Context, pkg: String): String {
-        labels.get(pkg)?.let { return it }
-        diskLabels?.get(pkg)?.let {
-            labels.put(pkg, it)
+    fun label(context: Context, pkg: String?): String {
+        val packageName = normalizePackage(pkg)
+        if (packageName.isBlank()) return packageName
+        labels.get(packageName)?.let { return it }
+        diskLabels?.get(packageName)?.let {
+            labels.put(packageName, it)
             return it
         }
         val label = runCatching {
             context.packageManager.getApplicationLabel(
-                context.packageManager.getApplicationInfo(pkg, 0)
+                context.packageManager.getApplicationInfo(packageName, 0)
             ).toString()
-        }.getOrDefault(pkg)
-        labels.put(pkg, label)
+        }.getOrDefault(packageName)
+        labels.put(packageName, label)
         return label
     }
 
@@ -59,6 +64,7 @@ object AppMetaCache {
     fun warmAll(context: Context, pkgs: Collection<String>) {
         if (pkgs.isEmpty()) return
         val targets = pkgs.asSequence()
+            .map { normalizePackage(it) }
             .filter { it.isNotBlank() }
             .filter { labels.get(it) == null && diskLabels?.get(it) == null }
             .distinct()
@@ -92,7 +98,7 @@ object AppMetaCache {
                 .getString(com.lsp.hypersidebar.prefs.PrefKeys.CACHED_LABELS, null) ?: return
             val obj = org.json.JSONObject(json)
             val map = mutableMapOf<String, String>()
-            for (key in obj.keys()) map[key] = obj.optString(key)
+            for (key in obj.keys()) map[normalizePackage(key)] = obj.optString(key)
             diskLabels = map
             HLog.i(TAG, "warmFromDisk: ${map.size} labels")
         }.onFailure { HLog.w(TAG, "warmFromDisk failed: ${it.message}") }
@@ -102,14 +108,20 @@ object AppMetaCache {
     fun persistToDisk(context: Context, snapshot: Map<String, String>) {
         if (snapshot.isEmpty()) return
         runCatching {
+            val normalized = snapshot.entries.associate { (raw, label) ->
+                normalizePackage(raw) to label
+            }
             val prefs = context.getSharedPreferences(MIRROR_PREFS, Context.MODE_PRIVATE)
-            val json = org.json.JSONObject(snapshot).toString()
+            val json = org.json.JSONObject(normalized).toString()
             if (prefs.getString(com.lsp.hypersidebar.prefs.PrefKeys.CACHED_LABELS, null) != json) {
                 prefs.edit()
                     .putString(com.lsp.hypersidebar.prefs.PrefKeys.CACHED_LABELS, json)
                     .apply()
-                HLog.i(TAG, "persistToDisk: ${snapshot.size} labels")
+                HLog.i(TAG, "persistToDisk: ${normalized.size} labels")
             }
         }.onFailure { HLog.w(TAG, "persistToDisk failed: ${it.message}") }
     }
+
+    /** label 缓存始终按真包名共享；wire key 先规范化为 packageName。 */
+    private fun normalizePackage(raw: String?): String = AppKey.parse(raw).packageName
 }

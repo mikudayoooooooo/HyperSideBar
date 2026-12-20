@@ -1,6 +1,7 @@
 package com.lsp.hypersidebar.ui.fan
 
 import android.content.Context
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.ShortcutAction
 
 /** launcher → securitycenter:ui 的执行转发广播 action（FreeformRelayHook 注册接收）。 */
@@ -22,8 +23,14 @@ interface FanLaunchStrategy {
     /**
      * 小窗启动。@param source 呼出扇形时冻结的前台应用（C3/C4 穿线，null=未知/
      * launcher/桌面——该次不记上下文）；launcher 侧经 FAN_EXTRA_SOURCE 广播随行。
+     * @param userId 主实例 0 或 XSpace 双开 999；包名始终传真包名。
      */
-    fun launchFreeform(context: Context, pkg: String, source: String? = null)
+    fun launchFreeform(
+        context: Context,
+        pkg: String,
+        source: String? = null,
+        userId: Int = AppKey.MAIN_USER_ID
+    )
     /** 面板自身小窗。@param source 三跳透传（fan→面板 intent→面板回传广播→记录点）。 */
     fun launchAllApps(context: Context, source: String? = null)
     fun openNativePanel(context: Context)
@@ -34,5 +41,9 @@ interface FanLaunchStrategy {
      * 默认空实现（launcher 侧无预热语义）；仅 :ui 的 DirectLaunchStrategy 覆写——
      * QS_TILE 目标包 kill+预 bind（FanPrewarmer）、图标缓存预灌（AppIconCache）。
      */
-    fun onFanShown(context: Context, quickActions: List<ShortcutAction>, fanAppPkgs: List<String>) {}
+    fun onFanShown(
+        context: Context,
+        quickActions: List<ShortcutAction>,
+        fanApps: List<AppKey>
+    ) {}
 }

@@ -11,6 +11,7 @@ import com.lsp.hypersidebar.ShortcutRelayReceiver
 import com.lsp.hypersidebar.prefs.HostPackages
 import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.ui.fan.FanLaunchStrategy
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.FailureReason
 import com.lsp.hypersidebar.util.FanPrewarmer
 import com.lsp.hypersidebar.util.FreeformLauncher
@@ -43,8 +44,8 @@ class DirectLaunchStrategy(
     private val remotePrefs: SharedPreferences
 ) : FanLaunchStrategy {
 
-    override fun launchFreeform(context: Context, pkg: String, source: String?) {
-        FreeformLauncher.launch(context, pkg, source)
+    override fun launchFreeform(context: Context, pkg: String, source: String?, userId: Int) {
+        FreeformLauncher.launch(context, pkg, source, userId)
     }
 
     override fun launchAllApps(context: Context, source: String?) {
@@ -233,7 +234,11 @@ class DirectLaunchStrategy(
      *  ① QS_TILE 目标包：呼出后 ~150ms kill 冻结进程 + 方案 B 预 bind（只 prime 不点击），
      *     AMS 拉全新进程（不在 frozen cgroup），点击时 TileService 已连接直连零延迟；
      *  ② 图标缓存预灌（扇形固定应用 + AllApps 首屏），面板打开无图标闪现。 */
-    override fun onFanShown(context: Context, quickActions: List<ShortcutAction>, fanAppPkgs: List<String>) {
+    override fun onFanShown(
+        context: Context,
+        quickActions: List<ShortcutAction>,
+        fanApps: List<AppKey>
+    ) {
         // 预 bind 走 SystemUI hook，cn 必须是扁平组件名（unflattenFromString 对裸包名
         // 返回 null → 接收端早退，预热静默空转）——与点击路径 sendBlocking 的 "$pkg/$full" 同构
         val tileTargets = quickActions
@@ -252,7 +257,9 @@ class DirectLaunchStrategy(
             context,
             tileTargets,
             // 图标预灌覆盖快捷栏宿主（此前只灌扇形包名，快捷栏图标冷呼出占位）
-            fanAppPkgs + quickActions.mapNotNull { it.packageName },
+            fanApps + quickActions.mapNotNull { sa ->
+                sa.packageName?.let { pkg -> AppKey(pkg, AppKey.MAIN_USER_ID) }
+            },
             RelayToken.read(remotePrefs)
         )
     }

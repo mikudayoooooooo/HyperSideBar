@@ -14,7 +14,7 @@ import kotlin.math.absoluteValue
 
 /**
  * 扇形图标状态（迭代六 2026-09-13 与 AllApps 的 AppIconCache 统一，IconLoader Drawable 缓存退役）：
- * 与 AllApps 面板共用进程级 LruCache（pkg → 128px Bitmap），预热（FanPrewarmer）与渲染同源。
+ * 与 AllApps 面板共用进程级 LruCache（AppKey → 128px Bitmap），预热（FanPrewarmer）与渲染同源。
  * 初值主线程同步查缓存（LruCache 查询无 binder）——命中则首帧即真图标，消灭此前
  * "每次呼出都从字母占位起步、异步换图闪变"（组合随池化逐呼出重建，旧异步路径必晚 1-2 帧）；
  * 仅真 miss 才走 IO 加载，到手后免主线程解码（旧路径 toBitmap 在组合期做，掉帧落在入场动画上）。
@@ -27,15 +27,15 @@ fun rememberAppIcon(
     val isRealIcon = !(app.isAction && app.packageName.isEmpty())
     // 随存的磁贴图标优先（内建 QS 磁贴无包名，2026-12-16）
     val pngBitmap = remember(app.iconPng) { IconPng.decode(app.iconPng) }
-    val state = remember(app.packageName, app.iconPng) {
-        mutableStateOf(pngBitmap ?: if (isRealIcon) AppIconCache.peek(app.packageName) else null)
+    val state = remember(app.key, app.iconPng) {
+        mutableStateOf(pngBitmap ?: if (isRealIcon) AppIconCache.peek(app.key) else null)
     }
 
-    LaunchedEffect(app.packageName, app.iconPng) {
+    LaunchedEffect(app.key, app.iconPng) {
         if (pngBitmap != null) {
             state.value = pngBitmap
         } else if (isRealIcon && state.value == null) {
-            state.value = AppIconCache.load(context, app.packageName)
+            state.value = AppIconCache.load(context, app.key)
         }
     }
 

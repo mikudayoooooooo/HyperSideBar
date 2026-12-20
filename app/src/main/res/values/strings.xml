@@ -39,6 +39,9 @@
     <string name="loading_apps">正在加载应用</string>
     <string name="apps_load_failed">应用列表加载失败</string>
     <string name="no_apps_found">未找到匹配的应用</string>
+    <string name="selected_apps_unavailable">当前不可用</string>
+    <string name="app_xspace_suffix">" · 双开"</string>
+    <string name="app_xspace_a11y">%1$s（双开）</string>
 
     <string name="appearance">外观</string>
     <string name="theme_mode">主题模式</string>

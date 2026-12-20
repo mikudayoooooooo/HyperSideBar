@@ -2,10 +2,13 @@ package com.lsp.hypersidebar.util
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ResolveInfo
 import android.os.Process
 import android.os.UserHandle
 import android.util.Log
 import com.lsp.hypersidebar.BuildConfig
+import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.util.HLog
 
 private const val TAG = "FreeformLauncher"
@@ -37,18 +40,31 @@ object FreeformLauncher {
      *               invoke 未抛"（与 ROM saveStartFreeform 同源；startActivityAsUser
      *               静默假成功无法再深检）。
      */
-    fun launch(context: Context, packageName: String, source: String? = null) {
-        val clsName = getMainActivity(context, packageName)
+    fun launch(
+        context: Context,
+        packageName: String,
+        source: String? = null,
+        userId: Int = AppKey.MAIN_USER_ID
+    ) {
+        if (!AppKey.isSupported(userId)) {
+            HLog.w(TAG, "launch rejected invalid userId: ${targetLog(packageName, userId)}")
+            toastOnMain(context, "无法打开 $packageName：不支持的用户身份")
+            return
+        }
+        val clsName = getMainActivityForUser(context, packageName, userId)
         if (clsName == null) {
-            HLog.w(TAG, "launch: cannot resolve main activity for $packageName")
-            toastOnMain(context, "无法打开 $packageName：找不到入口 Activity")
+            HLog.w(
+                TAG,
+                "launch: cannot resolve main activity: ${targetLog(packageName, userId)}"
+            )
+            toastOnMain(context, "无法打开 ${displayName(packageName, userId)}：找不到入口 Activity")
             return
         }
 
         // 唯一路径：MiuiMultiWindowUtils.getActivityOptions + startActivityAsUser（实测验证）。
         // com.miui.freeform.FreeformUtil 在任何进程都 ClassNotFound——旧"优先路径"从未生效，
         // 只贡献每次启动一条异常栈噪音，已移除
-        tryMiuiMultiWindow(context, packageName, clsName, source)
+        tryMiuiMultiWindow(context, packageName, clsName, source, userId)
     }
 
     /**
@@ -128,15 +144,29 @@ object FreeformLauncher {
      * 对无资格包返回 null）；注意 startActivityAsUser 对无效组件静默"成功"（-92），
      * 那条失败路径无法在此检测，只能靠数据源（准入列表）过滤。
      */
-    private fun tryMiuiMultiWindow(context: Context, packageName: String, clsName: String, source: String?) {
+    private fun tryMiuiMultiWindow(
+        context: Context,
+        packageName: String,
+        clsName: String,
+        source: String?,
+        userId: Int
+    ) {
+        val key = AppKey(packageName, userId)
+        var optionsLog = "not_resolved"
         try {
             val cls = Class.forName(MIUI_MULTI_WINDOW_UTILS)
             val options = getActivityOptions(cls, context, packageName) ?: run {
-                HLog.w(TAG, "MiuiMultiWindow: getActivityOptions returned null")
+                optionsLog = "null"
+                HLog.w(
+                    TAG,
+                    "MiuiMultiWindow: getActivityOptions returned null: " +
+                        targetLog(packageName, userId, clsName, optionsLog)
+                )
                 // PRD §9.4 字面措辞（展示与启动之间资格变化的兜底）
-                toastOnMain(context, "该应用不支持小窗")
+                toastOnMain(context, "${displayName(packageName, userId)}该应用不支持小窗")
                 return
             }
+            optionsLog = options.toBundle().toString()
             val intent = Intent(Intent.ACTION_MAIN).apply {
                 addCategory(Intent.CATEGORY_LAUNCHER)
                 setClassName(packageName, clsName)
@@ -147,19 +177,27 @@ object FreeformLauncher {
                 // 同语义）。未运行的应用照常全新拉起；已在本模块小窗的应用=把该窗带到
                 // 前台。AllApps 面板（launchSelfFreeform）本就只带 NEW_TASK，不受影响
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (userId == AppKey.XSPACE_USER_ID) {
+                    putExtra(PrefKeys.LAUNCH_EXTRA_AUTH_TO_CALL_XSPACE, true)
+                }
             }
+            val targetUser = targetUserHandle(userId)
             val method = context.javaClass.getMethod(
                 START_ACTIVITY_AS_USER,
                 Intent::class.java, android.os.Bundle::class.java, UserHandle::class.java
             )
-            method.invoke(context, intent, options.toBundle(), Process.myUserHandle())
-            HLog.i(TAG, "MiuiMultiWindow fallback success: $packageName/$clsName")
+            method.invoke(context, intent, options.toBundle(), targetUser)
+            HLog.i(
+                TAG,
+                "MiuiMultiWindow fallback success: " +
+                    targetLog(packageName, userId, clsName, optionsLog)
+            )
             // 上下文记录（C3，计划 §A3）：getActivityOptions 非 null 且 invoke 未抛=成功口径
             // （ROM saveStartFreeform 同源）。launcher/桌面来源在 C4 已归一为 null；这里的
             // 双保险再滤一次模块自身。失败不阻塞启动（runCatching 内静默）。
             if (source != null && source != MODULE_PACKAGE) {
                 val recorded = ContextLaunchLog.record(
-                    context.contentResolver, source, packageName
+                    context.contentResolver, source, key.wire
                 )
                 if (recorded) {
                     // 写读同进程（:ui）零延迟同步原料；launcher 侧靠 DataLoader 周期刷新
@@ -167,11 +205,158 @@ object FreeformLauncher {
                         ContextLaunchLog.countsAll(ContextLaunchLog.read(context.contentResolver))
                     )
                 }
-                HLog.i(TAG, "ctx recorded: $source->$packageName ok=$recorded")
+                HLog.i(TAG, "ctx recorded: $source->${key.wire} user=$userId ok=$recorded")
             }
         } catch (e: Exception) {
-            HLog.e(TAG, "MiuiMultiWindow fallback failed: ${e.message}")
-            toastOnMain(context, "小窗启动失败：$packageName")
+            HLog.e(
+                TAG,
+                "MiuiMultiWindow fallback failed: " +
+                    targetLog(packageName, userId, clsName, optionsLog) +
+                    " error=${errorLog(e)}"
+            )
+            toastOnMain(context, "小窗启动失败：${displayName(packageName, userId)}")
+        }
+    }
+
+    /**
+     * user 0 沿用系统默认解析；user 999 只接受目标用户内的 launcher Activity。
+     * queryIntentActivitiesAsUser 签名存在但为空/被拒/异常时直接失败，绝不回收 user 0 组件。
+     */
+    private fun getMainActivityForUser(context: Context, packageName: String, userId: Int): String? {
+        if (userId == AppKey.MAIN_USER_ID) return getMainActivity(context, packageName)
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setPackage(packageName)
+        }
+        val queryMethod = try {
+            PackageManager::class.java.getMethod(
+                "queryIntentActivitiesAsUser",
+                Intent::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+        } catch (e: NoSuchMethodException) {
+            HLog.w(
+                TAG,
+                "cross-user query signature missing, trying resolveActivityAsUser: " +
+                    targetLog(packageName, userId)
+            )
+            return resolveActivityAsUser(pm, intent, packageName, userId)
+        } catch (e: Exception) {
+            HLog.w(
+                TAG,
+                "cross-user query unavailable: ${targetLog(packageName, userId)} " +
+                    "error=${errorLog(e)}"
+            )
+            return null
+        }
+        return try {
+            val result = queryMethod.invoke(pm, intent, 0, userId)
+            val resolved = result as? List<*>
+            if (resolved == null) {
+                HLog.w(
+                    TAG,
+                    "cross-user query returned invalid result: ${targetLog(packageName, userId)}"
+                )
+                return null
+            }
+            val clsName = resolved.asSequence()
+                .mapNotNull { (it as? ResolveInfo)?.activityInfo?.name }
+                .firstOrNull { it.isNotBlank() }
+            if (clsName == null) {
+                HLog.w(
+                    TAG,
+                    "cross-user launcher query empty: ${targetLog(packageName, userId)}"
+                )
+            }
+            clsName
+        } catch (e: Exception) {
+            HLog.w(
+                TAG,
+                "cross-user query rejected/failed: ${targetLog(packageName, userId)} " +
+                    "error=${errorLog(e)}"
+            )
+            null
+        }
+    }
+
+    /** 仅在 query 签名缺失时兼容；仍按目标 user 解析，空/异常均失败。 */
+    private fun resolveActivityAsUser(
+        pm: PackageManager,
+        intent: Intent,
+        packageName: String,
+        userId: Int
+    ): String? {
+        val method = try {
+            PackageManager::class.java.getMethod(
+                "resolveActivityAsUser",
+                Intent::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+        } catch (e: NoSuchMethodException) {
+            HLog.w(
+                TAG,
+                "cross-user fallback signature missing: ${targetLog(packageName, userId)}"
+            )
+            return null
+        } catch (e: Exception) {
+            HLog.w(
+                TAG,
+                "cross-user fallback unavailable: ${targetLog(packageName, userId)} " +
+                    "error=${errorLog(e)}"
+            )
+            return null
+        }
+        return try {
+            val info = method.invoke(pm, intent, 0, userId) as? ResolveInfo
+            val clsName = info?.activityInfo?.name?.takeIf { it.isNotBlank() }
+            if (clsName == null) {
+                HLog.w(
+                    TAG,
+                    "cross-user fallback resolved empty: ${targetLog(packageName, userId)}"
+                )
+            }
+            clsName
+        } catch (e: Exception) {
+            HLog.w(
+                TAG,
+                "cross-user fallback rejected/failed: ${targetLog(packageName, userId)} " +
+                    "error=${errorLog(e)}"
+            )
+            null
+        }
+    }
+
+    private fun displayName(packageName: String, userId: Int): String =
+        if (userId == AppKey.XSPACE_USER_ID) "$packageName（双开）" else packageName
+
+    /** UserHandle.of(int) 是 hidden API；公开 SDK 桩没有该方法，按 ROM 反射获取。 */
+    private fun targetUserHandle(userId: Int): UserHandle {
+        if (userId == AppKey.MAIN_USER_ID) return Process.myUserHandle()
+        return runCatching {
+            UserHandle::class.java.getMethod("of", Int::class.javaPrimitiveType)
+                .invoke(null, userId) as UserHandle
+        }.getOrElse { error ->
+            throw IllegalStateException("UserHandle.of($userId) unavailable", error)
+        }
+    }
+
+    private fun targetLog(
+        packageName: String,
+        userId: Int,
+        clsName: String? = null,
+        options: String? = null
+    ): String = "user=$userId pkg=$packageName key=${AppKey(packageName, userId).wire} " +
+        "cls=${clsName ?: "-"} options=${options ?: "-"}"
+
+    private fun errorLog(e: Exception): String {
+        val cause = e.cause
+        return if (cause != null && cause !== e) {
+            "${e.javaClass.simpleName}->${cause.javaClass.simpleName}: ${cause.message}"
+        } else {
+            "${e.javaClass.simpleName}: ${e.message}"
         }
     }
 

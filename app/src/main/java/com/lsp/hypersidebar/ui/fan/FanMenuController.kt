@@ -9,12 +9,14 @@ import android.util.Log
 import android.view.MotionEvent
 import com.lsp.hypersidebar.prefs.LayoutDefaults
 import com.lsp.hypersidebar.prefs.PrefKeys
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.AppMetaCache
 import com.lsp.hypersidebar.util.DataLoader
 import com.lsp.hypersidebar.util.ShortcutKind
 import com.lsp.hypersidebar.util.ShortcutStore
 import com.lsp.hypersidebar.util.HLog
 import com.lsp.hypersidebar.util.StatsRecorder
+import java.util.Locale
 
 private const val TAG = "FanMenuController"
 
@@ -206,7 +208,7 @@ class FanMenuController(
             launchStrategy.onFanShown(
                 context,
                 data.runtimeQuick,
-                data.apps.map { it.packageName }.filter { it != ALL_APPS_PKG }
+                data.apps.map { it.key }.filter { it.packageName != ALL_APPS_PKG }
             )
             onMechanismResult?.invoke(true, "show ok")
             HLog.i(TAG, tl() + "show: fan overlay added (pooled), ${data.allQuick.size} quick actions, landscape=$isLandscape, " +
@@ -251,26 +253,34 @@ class FanMenuController(
         }
 
         val customApps = readStringSetPref(PrefKeys.CUSTOM_APPS, emptySet())
+            .map { AppKey.parse(it) }
         // 已选固定应用的用户排序（§2.4 拖动排序）：CUSTOM_APPS_ORDER 为权威，
         // 缺失项（旧数据/未排序）排在有序项之后
-        val customOrder = readCustomAppsOrder()
-        val orderedCustom = if (customOrder.isEmpty()) {
-            customApps
-        } else {
-            customApps.sortedBy { pkg ->
-                customOrder.indexOf(pkg).let { if (it >= 0) it else Int.MAX_VALUE }
-            }
-        }
+        val customOrder = readCustomAppsOrder().map { AppKey.parse(it) }
+        val customOrderIndex = customOrder.withIndex().associate { it.value to it.index }
+        val orderedCustom = customApps.distinct().sortedWith(
+            compareBy<AppKey> { customOrderIndex[it] ?: Int.MAX_VALUE }
+                .thenBy { AppMetaCache.label(context, it.packageName).lowercase(Locale.ROOT) }
+                .thenBy { it.userId }
+                .thenBy { it.packageName }
+        )
 
         // 条件式推荐（C4 接线）：按冻结来源排序（分数未就绪/来源 null ⇒ 内部回退今日行为）
         val allSystemApps = DataLoader.rankedApps(context, frozenSource)
-        val merged = LinkedHashSet<String>()
+            .map { AppKey.parse(it) }
+        val merged = LinkedHashSet<AppKey>()
         merged.addAll(orderedCustom)
         merged.addAll(allSystemApps)
         // 圈内末位常驻"全部应用"入口（PRD §7.3.2）：合并列表截到（总数-1）留出末位，
         // 哨兵项计入 7+4 参与正常环布局；合并列表为空时扇形单独承载哨兵（不再中止呼出）
         val apps = merged.take((maxOuter + maxInner - 1).coerceAtLeast(0))
-            .map { pkg -> FanAppInfo(pkg, AppMetaCache.label(context, pkg)) } +
+            .map { key ->
+                FanAppInfo(
+                    packageName = key.packageName,
+                    appName = AppMetaCache.label(context, key.packageName),
+                    userId = key.userId
+                )
+            } +
             FanAppInfo(ALL_APPS_PKG, "全部应用")
 
         // 快捷栏单一来源：面板占位（第一位，可用时）+ 用户启用的 shortcut_actions（PRD §7.1）
@@ -359,7 +369,11 @@ class FanMenuController(
             // 不经过 dispatchTouchEvent 转发路径，旧实现 10s 后即使手指一直在点也会自收
             onWindowTouch = { touchHeartbeat() }
             onAppSelected = { appInfo ->
-                HLog.i(TAG, tl() + "onAppSelected: ${appInfo.packageName}")
+                HLog.i(
+                    TAG,
+                    tl() + "onAppSelected: pkg=${appInfo.packageName} " +
+                        "user=${appInfo.userId} key=${appInfo.key.wire}"
+                )
                 val context = activeContext
                 if (context != null) {
                     val isAllApps = appInfo.packageName == ALL_APPS_PKG
@@ -376,7 +390,12 @@ class FanMenuController(
                         if (isAllApps) {
                             launchStrategy.launchAllApps(context, frozenSource)
                         } else {
-                            launchStrategy.launchFreeform(context, appInfo.packageName, frozenSource)
+                            launchStrategy.launchFreeform(
+                                context,
+                                appInfo.packageName,
+                                frozenSource,
+                                appInfo.userId
+                            )
                         }
                         hideAll()
                     }
@@ -405,7 +424,11 @@ class FanMenuController(
                         }
                         else -> {
                             // 防御分支：快捷项理论上均携带 actionHandle
-                            launchStrategy.launchFreeform(context, appInfo.packageName)
+                            launchStrategy.launchFreeform(
+                                context,
+                                appInfo.packageName,
+                                userId = appInfo.userId
+                            )
                         }
                     }
                 }

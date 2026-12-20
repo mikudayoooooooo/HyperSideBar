@@ -388,6 +388,13 @@ object SelfCheck {
                         " sectionLetters=${localPrefs.getString(PrefKeys.CACHED_SECTION_LETTERS, null)?.length ?: 0}B"
                 )
                 appendLine()
+                appendLine("== 双开清单与图标 ==")
+                appendLine(DataLoader.debugSummary())
+                appendLine(
+                    "XSpace 图标: " + runCatching { XSpaceIconResolver.describe(context) }
+                        .getOrElse { "能力探测失败：${it.message}" }
+                )
+                appendLine()
                 appendLine("== native 配置 ==")
                 appendLine("hsb.conf: " + (ConfigFileBridge.confPath() ?: "路径构造失败"))
                 val conf = runCatching { ConfigFileBridge.readConf() }.getOrNull()

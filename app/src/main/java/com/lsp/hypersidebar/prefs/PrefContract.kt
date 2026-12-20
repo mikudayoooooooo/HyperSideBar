@@ -243,6 +243,10 @@ object PrefKeys {
     // 注意 FAN_EXTRA_SHORTCUT/FAN_EXTRA_PKG 与 RELAY_LAUNCH_EXTRA_SHORTCUT/
     // SHORTCUT_ID_LAUNCH_EXTRA_PKG 值相同纯属两个通道取了同一个词——语义不同，勿合并常量
     const val FAN_EXTRA_PKG = "pkg"
+    /** 双开应用启动身份；缺省 user 0，只允许 0/999（wire 格式见 AppKey）。 */
+    const val FAN_EXTRA_USER_ID = "userId"
+    /** ROM 游戏加速器跨用户启动契约；仅 user 999 的目标 Intent 携带。 */
+    const val LAUNCH_EXTRA_AUTH_TO_CALL_XSPACE = "android.intent.extra.auth_to_call_xspace"
     const val FAN_EXTRA_ALL_APPS = "allApps"
     const val FAN_EXTRA_SHORTCUT = "shortcut"
     const val FAN_EXTRA_OPEN_PANEL = "openPanel"
@@ -343,16 +347,21 @@ object PrefKeys {
      *  区分 ":ui 进程死" 与 ":ui 活但持有旧令牌快照拒收" 这对同症（都表现为 relay dead） */
     const val PROBE_CODE_TOKEN_MISMATCH = 5
 
-    // ===== 固定应用选择页准入列表（设置页 ← :ui，探针同款有序广播信道） =====
-    // 背景：选择页此前走 PM 全列表，违反 PRD §7.3.3"无小窗资格的应用在数据源层面
-    // 即不展示"；而 getFreeformSuggestionList 在模块进程被 hidden API blocklist 拒绝
-    // （AllAppsActivity 同款坑），只能向 :ui（特权宿主）要。模块侧自建落库缓存，
-    // :ui 死时读"之前的"，首次且无应答才回退 PM 全列表。
+    // ===== 统一准入清单（设置页/AllApps/扇形共享，设置页 ← :ui 有序广播） =====
+    // 清单项是 AppKey.wire：user 0 为裸包名，双开为 pkg,,user999。模块进程被
+    // hidden API blocklist 拒绝，只能向 :ui（特权宿主）要；无应答时读缓存或
+    /* 旧方案记录（已废弃，2026-12-17）：只能向 :ui（特权宿主）要。模块侧自建落库缓存，
+    // :ui 死时读"之前的"，首次且无应答才回退 PM 全列表。 */
+    // ROM user 0 降级快照，不回退 PM 全列表。
     /** 设置页 → :ui 的准入列表请求 action（有序广播，resultExtras 回带） */
     const val ACTION_REQUEST_SUGGESTIONS = "com.lsp.hypersidebar.action.REQUEST_SUGGESTIONS"
-    /** 回带 extra：StringArrayList 包名（与 AllAppsActivity.EXTRA_SUGGESTIONS 同语义） */
+    /** 统一清单三态回执：失败/有清单/合法空清单。 */
+    const val SUGGESTION_CODE_DEAD = 0
+    const val SUGGESTION_CODE_OK = 1
+    const val SUGGESTION_CODE_EMPTY = 2
+    /** 回带 extra：StringArrayList<AppKey.wire>（与 AllAppsActivity.EXTRA_SUGGESTIONS 同语义） */
     const val EXTRA_SUGGESTION_LIST = "suggestions"
-    /** 模块本地准入列表缓存键（设置页 prefs，JSON 数组，与 DataLoader 落盘同格式） */
+    /** 统一清单 C 的 JSON 数组缓存；模块写 remotePrefs，经 ConfigSync 推给 hook 进程。 */
     const val CACHED_SUGGESTIONS = "cachedSuggestions"
     /** 模块本地 label 镜像键（AppMetaCache 落盘快照，JSON 对象 pkg→label，冷启动组装免逐包 PM binder） */
     const val CACHED_LABELS = "cachedLabels"

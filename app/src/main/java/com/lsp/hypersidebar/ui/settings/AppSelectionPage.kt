@@ -6,7 +6,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
-import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,9 +23,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -49,12 +45,17 @@ import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.ui.fan.AppIconImage
 import com.lsp.hypersidebar.ui.fan.FanAppInfo
 import com.lsp.hypersidebar.ui.fan.rememberAppIcon
+import com.lsp.hypersidebar.util.AppCatalog
+import com.lsp.hypersidebar.util.AppEntry
+import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.RemotePrefsBridge
+import com.lsp.hypersidebar.util.XSpaceIconResolver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
+import java.util.Locale
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Checkbox
 import top.yukonga.miuix.kmp.basic.CircularProgressIndicator
@@ -62,7 +63,6 @@ import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.InputField
 import top.yukonga.miuix.kmp.basic.PullToRefresh
 import top.yukonga.miuix.kmp.basic.SearchBar
-import top.yukonga.miuix.kmp.basic.SmallTitle
 import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.extended.Sort
@@ -70,20 +70,24 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
 import top.yukonga.miuix.kmp.utils.scrollEndHaptic
 
-private data class AppItem(
-    val label: String,
-    val packageName: String,
-    val isSystem: Boolean
+private data class AppSnapshot(
+    val apps: List<AppEntry>,
+    val unavailable: List<AppEntry>
 )
 
 private sealed interface AppLoadState {
     data object Loading : AppLoadState
-    data class Loaded(val apps: List<AppItem>) : AppLoadState
+    data class Loaded(val snapshot: AppSnapshot) : AppLoadState
     data object Failed : AppLoadState
 }
 
+private data class SuggestionResponse(
+    val code: Int,
+    val keys: List<String>
+)
+
 @Volatile
-private var cachedApps: List<AppItem>? = null
+private var cachedApps: AppSnapshot? = null
 
 @Composable
 internal fun AppSelectionPage(
@@ -101,15 +105,21 @@ internal fun AppSelectionPage(
     var refreshToken by remember { mutableStateOf(0) }
     var refreshing by remember { mutableStateOf(false) }
     var selectedApps by remember(effectivePrefs, prefsKey) {
-        mutableStateOf(effectivePrefs.getStringSet(prefsKey, emptySet()).orEmpty().toSet())
+        mutableStateOf(
+            effectivePrefs.getStringSet(prefsKey, emptySet()).orEmpty()
+                .map { AppKey.normalize(it) }
+                .toSet()
+        )
     }
     // 已选顺序（拖动排序，§2.4）：CUSTOM_APPS_ORDER JSON 数组为权威；
     // 顺序键缺失/不完整时（旧数据迁移——升级前勾选的应用不在键里）把缺失项
     // 追加尾部，保证已选组完整可见，否则已选应用会在列表中整体消失
     var selectedOrder by remember(effectivePrefs, prefsKey) {
-        val selected = effectivePrefs.getStringSet(prefsKey, emptySet()).orEmpty().toSet()
+        val selected = effectivePrefs.getStringSet(prefsKey, emptySet()).orEmpty()
+            .map { AppKey.normalize(it) }
+            .toSet()
         val stored = loadSelectedOrder(effectivePrefs)
-        mutableStateOf(stored.filter { it in selected } + (selected - stored.toSet()))
+        mutableStateOf(stored.filter { it in selected }.distinct())
     }
 
     fun persistSelection() {
@@ -120,20 +130,20 @@ internal fun AppSelectionPage(
         )
     }
 
-    fun toggle(pkg: String) {
+    fun toggle(wire: String) {
         selectedApps = selectedApps.toMutableSet().apply {
-            if (!remove(pkg)) add(pkg)
+            if (!remove(wire)) add(wire)
         }.toSet()
-        selectedOrder = if (pkg in selectedOrder) {
-            selectedOrder - pkg
+        selectedOrder = if (wire in selectedOrder) {
+            selectedOrder - wire
         } else {
-            selectedOrder + pkg
+            selectedOrder + wire
         }
         persistSelection()
     }
 
     val loadState by produceState<AppLoadState>(
-        initialValue = cachedApps?.let(AppLoadState::Loaded) ?: AppLoadState.Loading,
+        initialValue = cachedApps?.let { AppLoadState.Loaded(it) } ?: AppLoadState.Loading,
         key1 = context.applicationContext,
         key2 = refreshToken
     ) {
@@ -142,44 +152,46 @@ internal fun AppSelectionPage(
             if (cachedApps != null && refreshToken == 0) return@produceState
             val appContext = context.applicationContext
 
-            // ① 读"之前的"：模块本地准入列表缓存（:ui 上次回带后落库），秒开且不依赖 :ui 存活。
-            // 准入数据源（PRD §7.3.3"无小窗资格的应用在数据源层面即不展示"）取代原 PM 全列表
+            // ① 读"之前的"：模块本地统一清单缓存（:ui 上次回带后落库），秒开且不依赖 :ui 存活。
+            // 每个字符串都是 AppKey.wire；合法空缓存也是权威空态，不能当缓存缺失。
             val cached = readCachedSuggestions(effectivePrefs)
-            if (cached.isNotEmpty()) {
+            if (cached != null) {
                 val items = withContext(Dispatchers.IO) {
-                    withMissingPinned(appContext, effectivePrefs, prefsKey, loadAdmissionItems(appContext, cached))
+                    loadSnapshot(appContext, effectivePrefs, prefsKey, cached)
                 }
                 cachedApps = items
                 value = AppLoadState.Loaded(items)
+            } else {
+                // 刷新失败时保留本次会话已经展示过的权威快照。
+                cachedApps?.let {
+                    value = AppLoadState.Loaded(it)
+                }
             }
 
-            // ② 有序广播向 :ui 刷新（探针同款信道，PRD 准入列表权威源）：应答非空且与缓存
-            // 不同才重排 + 落库，页面无感更新
-            val fresh: List<String>? = suspendCoroutine { cont ->
+            // ② 有序广播向 :ui 刷新（探针同款信道，统一清单权威源）：只有 code 1/2
+            // 才覆盖缓存；code 2 是合法空清单，code 0 才按失败处理。
+            val response: SuggestionResponse? = suspendCoroutine { cont ->
                 requestSuggestionsFromUi(appContext) { cont.resume(it) }
             }
-            if (fresh != null && fresh != cached) {
-                val items = withContext(Dispatchers.IO) {
-                    withMissingPinned(appContext, effectivePrefs, prefsKey, loadAdmissionItems(appContext, fresh))
+            if (response != null) {
+                val fresh = response.keys
+                if (cached == null || fresh != cached) {
+                    val items = withContext(Dispatchers.IO) {
+                        loadSnapshot(appContext, effectivePrefs, prefsKey, fresh)
+                    }
+                    persistCachedSuggestions(effectivePrefs, fresh)
+                    cachedApps = items
+                    value = AppLoadState.Loaded(items)
                 }
-                persistCachedSuggestions(effectivePrefs, fresh)
-                cachedApps = items
-                value = AppLoadState.Loaded(items)
                 return@produceState
             }
-            if (cached.isNotEmpty()) return@produceState
+            if (cached != null || cachedApps != null) {
+                return@produceState
+            }
 
-            // ③ 兜底：无缓存且 :ui 无应答/空缓存 → PM 全列表（模块进程被 blocklist 拒绝调
-            // 准入 API，原现状路径；此时扇形端也必然无准入数据，此处固定项不会被消费）
-            value = runCatching {
-                withContext(Dispatchers.IO) { loadInstalledApps(appContext) }
-            }.fold(
-                onSuccess = { apps ->
-                    cachedApps = apps
-                    AppLoadState.Loaded(apps)
-                },
-                onFailure = { AppLoadState.Failed }
-            )
+            // ③ 无缓存且 :ui 无应答：保留失败态。这里绝不回退 PM 全列表，否则隐私/
+            // 黑名单/不可 resize 应用会绕过 ROM 准入口径重新进入设置页。
+            value = AppLoadState.Failed
         } finally {
             // 扫描结束即收指示器：原实现看 loadState 是否变 Loaded，但新数据同尺寸时
             // produceState 不写新值 ⇒ 指示器挂在旧 Loaded 上立刻熄灭（"刷新没反应"）
@@ -206,8 +218,11 @@ internal fun AppSelectionPage(
                 .padding(horizontal = SettingsDimens.ScreenInset, vertical = 8.dp)
         ) { }
 
+        val availableSelectedCount = (loadState as? AppLoadState.Loaded)?.let { state ->
+            state.snapshot.apps.count { it.key.wire in selectedApps }
+        } ?: 0
         Text(
-            text = stringResource(R.string.selected_apps_count, selectedApps.size),
+            text = stringResource(R.string.selected_apps_count, availableSelectedCount),
             style = MiuixTheme.textStyles.footnote1,
             color = MiuixTheme.colorScheme.primary,
             modifier = Modifier.padding(horizontal = SettingsDimens.TitleInset, vertical = 4.dp)
@@ -217,34 +232,45 @@ internal fun AppSelectionPage(
             AppLoadState.Loading -> LoadingApps()
             AppLoadState.Failed -> MessageState(stringResource(R.string.apps_load_failed))
             is AppLoadState.Loaded -> {
-                // 已选优先（§2.4）：选中项按 CUSTOM_APPS_ORDER 置顶成组，
-                // 未选保持 user→system 原排序；搜索结果同规则
-                val filteredApps = remember(searchQuery, state.apps, selectedApps, selectedOrder) {
-                    val base = if (searchQuery.isBlank()) {
-                        state.apps
-                    } else {
-                        state.apps.filter { app ->
-                            app.label.contains(searchQuery, ignoreCase = true) ||
-                                app.packageName.contains(searchQuery, ignoreCase = true)
-                        }
-                    }
-                    val byPkg = base.associateBy { it.packageName }
-                    val orderedSelected = selectedOrder.mapNotNull { byPkg[it] }
-                    val rest = base.filter { it.packageName !in selectedApps }
-                    orderedSelected + rest
+                // 已选可用项按自定义顺序置顶；已选但不在 C 的条目单独成组，不计入可用数量。
+                // 搜索与分组都基于基础 label 和 AppKey，不使用图标降级后追加的可见后缀。
+                val sections = remember(
+                    searchQuery,
+                    state.snapshot,
+                    selectedApps,
+                    selectedOrder
+                ) {
+                    buildAppSelectionSections(
+                        apps = state.snapshot.apps,
+                        unavailable = state.snapshot.unavailable,
+                        selected = selectedApps,
+                        selectedOrder = selectedOrder,
+                        query = searchQuery
+                    )
                 }
                 AppList(
-                    apps = filteredApps,
+                    sections = sections,
                     showGroups = searchQuery.isBlank(),
                     selectedApps = selectedApps,
+                    canReorder = searchQuery.isBlank(),
                     refreshing = refreshing,
                     onRefresh = { refreshing = true; refreshToken++ },
                     onToggle = { toggle(it) },
-                    onReorder = { fromPkg, toPkg ->
-                        val from = selectedOrder.indexOf(fromPkg)
-                        val to = selectedOrder.indexOf(toPkg)
+                    onReorder = { fromWire, toWire ->
+                        // 旧数据缺失的顺序项由分组函数按 label 追加；拖动时以当前可见顺序
+                        // 补全 selectedOrder，避免这些项因 indexOf=-1 无法参与重排。
+                        val displayOrder = sections
+                            .filter {
+                                it.kind == AppSectionKind.Selected ||
+                                    it.kind == AppSectionKind.Unavailable
+                            }
+                            .flatMap { it.items }
+                            .map { it.key.wire }
+                            .distinct()
+                        val from = displayOrder.indexOf(fromWire)
+                        val to = displayOrder.indexOf(toWire)
                         if (from >= 0 && to >= 0) {
-                            selectedOrder = selectedOrder.toMutableList().apply { add(to, removeAt(from)) }
+                            selectedOrder = displayOrder.toMutableList().apply { add(to, removeAt(from)) }
                         }
                     },
                     onReorderFinished = { persistSelection() }
@@ -260,6 +286,9 @@ private fun loadSelectedOrder(prefs: SharedPreferences): List<String> {
     return runCatching {
         val arr = org.json.JSONArray(json)
         (0 until arr.length()).map { arr.optString(it) }
+            .filter { it.isNotBlank() }
+            .map { AppKey.normalize(it) }
+            .distinct()
     }.getOrDefault(emptyList())
 }
 
@@ -295,39 +324,42 @@ private sealed interface AppCell {
 
 private data class HeaderCell(val text: String, override val key: String) : AppCell
 
-private data class RowCell(val app: AppItem) : AppCell {
-    override val key get() = app.packageName
+private data class RowCell(val app: AppEntry) : AppCell {
+    override val key get() = app.key.wire
 }
+
+internal enum class AppSectionKind { Selected, Unavailable, User, System }
+
+internal data class AppSelectionSection(
+    val kind: AppSectionKind,
+    val items: List<AppEntry>
+)
 
 @Composable
 private fun AppList(
-    apps: List<AppItem>,
+    sections: List<AppSelectionSection>,
     showGroups: Boolean,
     selectedApps: Set<String>,
+    canReorder: Boolean,
     refreshing: Boolean,
     onRefresh: () -> Unit,
     onToggle: (String) -> Unit,
-    onReorder: (fromPkg: String, toPkg: String) -> Unit,
+    onReorder: (fromWire: String, toWire: String) -> Unit,
     onReorderFinished: () -> Unit
 ) {
-    if (apps.isEmpty()) {
+    if (sections.all { it.items.isEmpty() }) {
         MessageState(stringResource(R.string.no_apps_found))
         return
     }
-    // 已选优先分组：[已选 N] → 未选用户应用 → 系统应用；已选组内可拖动排序
-    val selectedCount = remember(apps, selectedApps) {
-        apps.count { it.packageName in selectedApps }
-    }
-    val firstSystemUnselected = remember(apps, selectedApps) {
-        apps.drop(selectedCount).indexOfFirst { it.isSystem }
-            .let { if (it >= 0) it + selectedCount else -1 }
-    }
+    // 已选可用项 → 当前不可用 → 未选用户应用 → 系统应用；只有已选行可拖动。
+    val selectedCount = sections
+        .firstOrNull { it.kind == AppSectionKind.Selected }
+        ?.items?.size ?: 0
     val cells = buildAppCells(
-        apps = apps,
+        sections = sections,
         showGroups = showGroups,
-        selectedCount = selectedCount,
-        firstSystemUnselected = firstSystemUnselected,
         selectedGroupTitle = stringResource(R.string.selected_apps_group, selectedCount),
+        unavailableGroupTitle = stringResource(R.string.selected_apps_unavailable),
         userAppsTitle = stringResource(R.string.user_apps),
         systemAppsTitle = stringResource(R.string.system_apps)
     )
@@ -338,10 +370,12 @@ private fun AppList(
         // 库默认触发带太窄（贴屏边才滚），放宽到 120dp——手柄拖拽时手指够不到屏幕边缘
         scrollThreshold = 120.dp
     ) { from, to ->
-        val fromPkg = from.key as? String
-        val toPkg = to.key as? String
+        val fromWire = from.key as? String
+        val toWire = to.key as? String
         // 换位只在已选行之间发生：标题格与未选行（顺序由分组规则决定）不作目标
-        if (fromPkg != null && toPkg != null && toPkg in selectedApps) onReorder(fromPkg, toPkg)
+        if (canReorder && fromWire != null && toWire != null && toWire in selectedApps) {
+            onReorder(fromWire, toWire)
+        }
     }
     val haptics = LocalHapticFeedback.current
     PullToRefresh(
@@ -365,10 +399,15 @@ private fun AppList(
             when (cell) {
                 is HeaderCell -> SectionTitle(text = cell.text)
                 is RowCell -> {
-                    val pkg = cell.app.packageName
-                    val checked = pkg in selectedApps
+                    val wire = cell.app.key.wire
+                    val checked = wire in selectedApps
                     if (!checked) {
-                        AppSelectionRow(app = cell.app, isChecked = false, onToggle = { onToggle(pkg) })
+                        AppSelectionRow(
+                            app = cell.app,
+                            isChecked = false,
+                            canReorder = canReorder,
+                            onToggle = { onToggle(wire) }
+                        )
                     } else {
                         ReorderableItem(
                             state = reorderState,
@@ -382,13 +421,18 @@ private fun AppList(
                             AppSelectionRow(
                                 app = cell.app,
                                 isChecked = true,
-                                onToggle = { onToggle(pkg) },
-                                handleModifier = Modifier.longPressDraggableHandle(
-                                    onDragStarted = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    },
-                                    onDragStopped = onReorderFinished
-                                ),
+                                canReorder = canReorder,
+                                onToggle = { onToggle(wire) },
+                                handleModifier = if (canReorder) {
+                                    Modifier.longPressDraggableHandle(
+                                        onDragStarted = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        },
+                                        onDragStopped = onReorderFinished
+                                    )
+                                } else {
+                                    Modifier
+                                },
                                 modifier = Modifier.graphicsLayer {
                                     scaleX = scale
                                     scaleY = scale
@@ -404,55 +448,71 @@ private fun AppList(
 }
 
 private fun buildAppCells(
-    apps: List<AppItem>,
+    sections: List<AppSelectionSection>,
     showGroups: Boolean,
-    selectedCount: Int,
-    firstSystemUnselected: Int,
     selectedGroupTitle: String,
+    unavailableGroupTitle: String,
     userAppsTitle: String,
     systemAppsTitle: String
 ): List<AppCell> {
-    val cells = ArrayList<AppCell>(apps.size + 2)
-    apps.forEachIndexed { index, app ->
+    val cells = ArrayList<AppCell>()
+    sections.forEach { section ->
+        if (section.items.isEmpty()) return@forEach
         if (showGroups) {
-            // 与旧内联版同规则：when 级联，一个索引位最多一个小标题
-            val header = when {
-                index == 0 && selectedCount > 0 -> selectedGroupTitle to "header_selected"
-                index == selectedCount ->
-                    (if (app.isSystem) systemAppsTitle else userAppsTitle) to "header_unselected"
-                index == firstSystemUnselected -> systemAppsTitle to "header_system"
-                else -> null
+            val title = when (section.kind) {
+                AppSectionKind.Selected -> selectedGroupTitle
+                AppSectionKind.Unavailable -> unavailableGroupTitle
+                AppSectionKind.User -> userAppsTitle
+                AppSectionKind.System -> systemAppsTitle
             }
-            if (header != null) cells += HeaderCell(header.first, header.second)
+            cells += HeaderCell(title, "header:${section.kind.name.lowercase(Locale.ROOT)}")
         }
-        cells += RowCell(app)
+        section.items.forEach { cells += RowCell(it) }
     }
     return cells
 }
 
 @Composable
 private fun AppSelectionRow(
-    app: AppItem,
+    app: AppEntry,
     isChecked: Boolean,
+    canReorder: Boolean,
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
     handleModifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val appInfo = remember(app.packageName, app.label) {
-        FanAppInfo(packageName = app.packageName, appName = app.label)
+    val appInfo = remember(app.key, app.label) {
+        FanAppInfo(
+            packageName = app.key.packageName,
+            appName = app.label,
+            userId = app.key.userId
+        )
     }
     val (bitmap, fallbackColor) = rememberAppIcon(context, appInfo)
     val colors = currentFanThemeColors()
+    val visibleLabel = if (
+        app.key.userId != AppKey.MAIN_USER_ID &&
+        XSpaceIconResolver.degraded(app.key.packageName, app.key.userId)
+    ) {
+        app.label + stringResource(R.string.app_xspace_suffix)
+    } else {
+        app.label
+    }
+    val accessibilityLabel = if (app.key.userId != AppKey.MAIN_USER_ID) {
+        stringResource(R.string.app_xspace_a11y, app.label)
+    } else {
+        app.label
+    }
 
     BasicComponent(
-        title = app.label,
-        summary = app.packageName,
+        title = visibleLabel,
+        summary = app.key.packageName,
         startAction = {
             AppIconImage(
                 bitmap = bitmap,
                 fallbackColor = fallbackColor,
-                appName = app.label,
+                appName = accessibilityLabel,
                 size = 36f,
                 colors = colors
             )
@@ -471,7 +531,7 @@ private fun AppSelectionRow(
                     .then(if (isChecked) handleModifier else Modifier),
                 contentAlignment = Alignment.Center
             ) {
-                if (isChecked) {
+                if (isChecked && canReorder) {
                     Icon(
                         imageVector = MiuixIcons.Sort,
                         contentDescription = stringResource(R.string.shortcut_drag_handle),
@@ -486,80 +546,106 @@ private fun AppSelectionRow(
     )
 }
 
-private fun loadInstalledApps(context: Context): List<AppItem> {
-    val packageManager = context.packageManager
-    // minSdk 33：ApplicationInfoFlags 版恒定可用，无版本分支
-    val installed = packageManager.getInstalledApplications(PackageManager.ApplicationInfoFlags.of(0))
-    return installed
-        .asSequence()
-        .filter { it.enabled }
-        .map { info ->
-            AppItem(
-                label = packageManager.getApplicationLabel(info).toString(),
-                packageName = info.packageName,
-                isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0
-            )
-        }
-        .sortedWith(compareBy({ it.isSystem }, { it.label.lowercase() }))
-        .toList()
+/**
+ * 设置页纯分组规则：已选可用 → 当前不可用 → 用户应用 → 系统应用。
+ * 所有身份比较都用 wire key；搜索“双开”直接看 userId，不依赖图标降级后缀。
+ */
+internal fun buildAppSelectionSections(
+    apps: List<AppEntry>,
+    unavailable: List<AppEntry>,
+    selected: Set<String>,
+    selectedOrder: List<String>,
+    query: String
+): List<AppSelectionSection> {
+    val selectedKeys = selected.map { AppKey.normalize(it) }.toSet()
+    val order = selectedOrder.map { AppKey.normalize(it) }.distinct()
+    val trimmedQuery = query.trim()
+
+    fun matches(app: AppEntry): Boolean {
+        if (trimmedQuery.isEmpty()) return true
+        if (trimmedQuery == "双开" && app.key.userId != 0) return true
+        return app.label.contains(trimmedQuery, ignoreCase = true) ||
+            app.key.packageName.contains(trimmedQuery, ignoreCase = true) ||
+            app.key.wire.contains(trimmedQuery, ignoreCase = true)
+    }
+
+    fun orderedSelected(items: List<AppEntry>): List<AppEntry> {
+        val selectedItems = items.filter { it.key.wire in selectedKeys }
+        val byWire = selectedItems.associateBy { it.key.wire }
+        val ordered = order.mapNotNull { byWire[it] }.distinctBy { it.key.wire }
+        val orderedKeys = ordered.mapTo(HashSet()) { it.key.wire }
+        return ordered + AppCatalog.sortEntries(selectedItems.filter { it.key.wire !in orderedKeys })
+    }
+
+    val filteredApps = apps.filter(::matches)
+    val filteredUnavailable = unavailable.filter { it.key.wire in selectedKeys && matches(it) }
+    val selectedAvailable = orderedSelected(filteredApps)
+    val selectedUnavailable = orderedSelected(filteredUnavailable)
+    val unselected = filteredApps.filter { it.key.wire !in selectedKeys }
+    val userApps = AppCatalog.sortEntries(unselected.filter { !it.isSystem })
+    val systemApps = AppCatalog.sortEntries(unselected.filter { it.isSystem })
+
+    return listOfNotNull(
+        AppSelectionSection(AppSectionKind.Selected, selectedAvailable)
+            .takeIf { it.items.isNotEmpty() },
+        AppSelectionSection(AppSectionKind.Unavailable, selectedUnavailable)
+            .takeIf { it.items.isNotEmpty() },
+        AppSelectionSection(AppSectionKind.User, userApps)
+            .takeIf { it.items.isNotEmpty() },
+        AppSelectionSection(AppSectionKind.System, systemApps)
+            .takeIf { it.items.isNotEmpty() }
+    )
 }
 
-/** 读模块本地准入列表缓存（"读之前的"主路径）；缺失/损坏返回空 */
-private fun readCachedSuggestions(prefs: SharedPreferences): List<String> =
+private fun loadSnapshot(
+    context: Context,
+    prefs: SharedPreferences,
+    prefsKey: String,
+    wireKeys: List<String>
+): AppSnapshot {
+    val keys = AppCatalog.parseKeys(wireKeys)
+    val apps = AppCatalog.sortEntries(loadEntries(context, keys))
+    val available = apps.mapTo(HashSet()) { it.key.wire }
+    val selected = prefs.getStringSet(prefsKey, emptySet()).orEmpty()
+        .map { AppKey.normalize(it) }
+        .toSet()
+    val missingKeys = AppCatalog.parseKeys(selected - available)
+    val unavailable = AppCatalog.sortEntries(loadEntries(context, missingKeys))
+    return AppSnapshot(apps = apps, unavailable = unavailable)
+}
+
+/** wire key → AppEntry；label/isSystem 按真包名共享，PM 失败也不把 C 成员从清单里删掉。 */
+private fun loadEntries(context: Context, keys: List<AppKey>): List<AppEntry> {
+    val packageManager = context.packageManager
+    return keys.groupBy { it.packageName }.values.flatMap { samePackage ->
+        val packageName = samePackage.first().packageName
+        val info = runCatching {
+            packageManager.getApplicationInfo(packageName, 0)
+        }.getOrNull()
+        val label = info?.let {
+            runCatching { packageManager.getApplicationLabel(it).toString() }.getOrNull()
+        } ?: packageName
+        val isSystem = info != null && info.flags and ApplicationInfo.FLAG_SYSTEM != 0
+        samePackage.map { key -> AppEntry(key = key, label = label, isSystem = isSystem) }
+    }
+}
+
+/** 读模块本地统一清单缓存；null = 缺失/损坏，空列表 = 合法空清单。 */
+private fun readCachedSuggestions(prefs: SharedPreferences): List<String>? =
     runCatching {
         prefs.getString(PrefKeys.CACHED_SUGGESTIONS, null)?.let { json ->
             val arr = org.json.JSONArray(json)
             (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotEmpty() }
         }
-    }.getOrNull().orEmpty()
+    }.getOrNull()
 
-/** 准入列表落库（:ui 上次回带结果；与 DataLoader 落盘同格式），空列表不覆盖 */
-private fun persistCachedSuggestions(prefs: SharedPreferences, pkgs: List<String>) {
-    if (pkgs.isEmpty()) return
-    runCatching { prefs.savePref(PrefKeys.CACHED_SUGGESTIONS, org.json.JSONArray(pkgs).toString()) }
+/** 统一清单落库；code 2 的合法空列表也必须覆盖旧缓存。 */
+private fun persistCachedSuggestions(prefs: SharedPreferences, keys: List<String>) {
+    runCatching { prefs.savePref(PrefKeys.CACHED_SUGGESTIONS, org.json.JSONArray(keys).toString()) }
 }
 
-/** 准入包名 → AppItem（label 走 PM；已卸载的剔除，其固定引用由 withMissingPinned 保住） */
-private fun loadAdmissionItems(context: Context, pkgs: List<String>): List<AppItem> {
-    val packageManager = context.packageManager
-    return pkgs.mapNotNull { pkg ->
-        runCatching {
-            val info = packageManager.getApplicationInfo(pkg, 0)
-            AppItem(
-                label = packageManager.getApplicationLabel(info).toString(),
-                packageName = pkg,
-                isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0
-            )
-        }.getOrNull()
-    }.sortedWith(compareBy({ it.isSystem }, { it.label.lowercase() }))
-}
-
-/** 已固定但不在准入列表里的项仍要可见（用户资产；资格变化只影响启动，PRD §9.4 toast 兜底） */
-private fun withMissingPinned(
-    context: Context,
-    prefs: SharedPreferences,
-    prefsKey: String,
-    items: List<AppItem>
-): List<AppItem> {
-    val missing = prefs.getStringSet(prefsKey, emptySet()).orEmpty() -
-        items.map { it.packageName }.toSet()
-    if (missing.isEmpty()) return items
-    val packageManager = context.packageManager
-    val extras = missing.map { pkg ->
-        runCatching {
-            val info = packageManager.getApplicationInfo(pkg, 0)
-            AppItem(
-                label = packageManager.getApplicationLabel(info).toString(),
-                packageName = pkg,
-                isSystem = info.flags and ApplicationInfo.FLAG_SYSTEM != 0
-            )
-        }.getOrNull() ?: AppItem(label = pkg, packageName = pkg, isSystem = true)
-    }
-    return items + extras  // 已选置顶由 UI 层 selectedOrder 排序处理，这里只保证存在
-}
-
-/** 有序广播向 :ui 请求准入列表（探针同款信道）；null = 无应答（:ui 死/未激活）或空缓存 */
-private fun requestSuggestionsFromUi(context: Context, onResult: (List<String>?) -> Unit) {
+/** 有序广播向 :ui 请求统一清单；code 1/2 为权威应答，code 0/无应答为失败。 */
+private fun requestSuggestionsFromUi(context: Context, onResult: (SuggestionResponse?) -> Unit) {
     val intent = Intent(PrefKeys.ACTION_REQUEST_SUGGESTIONS).apply {
         setPackage(HostPackages.UI_HOST)
         // 跨进程防伪令牌（:ui 侧 FreeformRelayHook 校验）
@@ -571,10 +657,24 @@ private fun requestSuggestionsFromUi(context: Context, onResult: (List<String>?)
             null,
             object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
-                    val list = runCatching {
-                        getResultExtras(true).getStringArrayList(PrefKeys.EXTRA_SUGGESTION_LIST)
-                    }.getOrNull().orEmpty()
-                    onResult(list.ifEmpty { null })
+                    val code = resultCode
+                    if (code != PrefKeys.SUGGESTION_CODE_OK && code != PrefKeys.SUGGESTION_CODE_EMPTY) {
+                        onResult(null)
+                        return
+                    }
+                    val list = if (code == PrefKeys.SUGGESTION_CODE_EMPTY) {
+                        emptyList()
+                    } else {
+                        val supplied = runCatching {
+                            getResultExtras(true).getStringArrayList(PrefKeys.EXTRA_SUGGESTION_LIST)
+                        }.getOrNull()
+                        if (supplied == null) {
+                            onResult(null)
+                            return
+                        }
+                        supplied
+                    }
+                    onResult(SuggestionResponse(code, list))
                 }
             },
             Handler(Looper.getMainLooper()),

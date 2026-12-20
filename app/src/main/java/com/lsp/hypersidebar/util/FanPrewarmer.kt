@@ -2,9 +2,7 @@ package com.lsp.hypersidebar.util
 
 import android.content.Context
 import android.content.SharedPreferences
-import android.util.Log
 import com.lsp.hypersidebar.prefs.PrefKeys
-import com.lsp.hypersidebar.util.HLog
 
 /**
  * fan 呼出预热器（2026-09-07 方案 2：bind 唤醒 relay + prebind，无 kill）。
@@ -43,8 +41,8 @@ object FanPrewarmer {
      * fan 呼出后预热入口（仅 :ui 的 DirectLaunchStrategy 调用，主线程安全立即返回）。
      * @param tileTargets QS_TILE 项的 (目标包名, 扁平组件名"pkg/cls") 对（去重后）——
      *   解冻按包名、预 bind 按组件名（hook 接收端 unflattenFromString 对裸包名返回 null）
-     * @param fanAppPkgs 扇形+快捷栏图标包名（不含 ALL_APPS 哨兵；快捷栏宿主由调用方并入），
-     *   用于图标缓存预灌
+     * @param fanApps 扇形+快捷栏图标身份（不含 ALL_APPS 哨兵；快捷栏宿主由调用方并入），
+     *   用于图标缓存预灌，主/双开不能合并
      * @param token      remotePrefs 令牌（relay 防伪，与点击同款）
      */
 
@@ -55,13 +53,13 @@ object FanPrewarmer {
             .onFailure { HLog.w(TAG, "executor shutdown failed: ${it.message}") }
         runCatching { HLog.i(TAG, "releaseForReload: done") }
     }
-    fun onFanShown(context: Context, tileTargets: List<Pair<String, String>>, fanAppPkgs: List<String>, token: String?) {
+    fun onFanShown(context: Context, tileTargets: List<Pair<String, String>>, fanApps: List<AppKey>, token: String?) {
         val appCtx = context.applicationContext
         // 图标预热：只灌本进程会画的那批（扇形固定应用+快捷栏宿主）。旧实现并把
         // DataLoader.loadApps() 的结果也灌进来（注释说是"AllApps 首屏"）——但 AppIconCache
         // 是**进程级 object**，而 AllApps 面板跑在模块进程（AndroidManifest 无 android:process），
         // :ui 灌的这份对面板完全不可见 ⇒ 纯浪费（2026-10-31 核实后删）。
-        AppIconCache.preload(appCtx, fanAppPkgs.distinct().take(ICON_PRELOAD_COUNT))
+        AppIconCache.preload(appCtx, fanApps.distinct().take(ICON_PRELOAD_COUNT))
         if (tileTargets.isEmpty()) return
         executor.execute {
             runCatching {
@@ -70,6 +68,14 @@ object FanPrewarmer {
             }.onFailure { HLog.w(TAG, "prewarm loop failed: ${it.message}") }
         }
     }
+
+    /** 旧裸包名入口规范化为 user 0；Collection 重载避免 List<AppKey> 的 JVM 签名冲突。 */
+    fun onFanShown(
+        context: Context,
+        tileTargets: List<Pair<String, String>>,
+        fanAppPkgs: Collection<String>,
+        token: String?
+    ) = onFanShown(context, tileTargets, fanAppPkgs.map { AppKey.parse(it) }, token)
 
     /** 空闲预热装配延迟（图标预灌先行，错开 boot CPU 尖峰） */
     const val WARMUP_ASSEMBLY_DELAY_MS = 1500L
@@ -104,14 +110,18 @@ object FanPrewarmer {
                 }
             }
         }.filter { it.isNotBlank() }
+            .map { AppKey.parse(it) }
+            .distinct()
         val recommended = runCatching { DataLoader.loadApps(context) }.getOrDefault(emptyList())
+            .map { AppKey.parse(it) }
+            .distinct()
         val targets = (base + recommended.take(ICON_PRELOAD_COUNT)).distinct()
         if (targets.isNotEmpty()) AppIconCache.preload(context, targets)
         runCatching { AppMetaCache.warmFromDisk(context) }
-        base.forEach { runCatching { AppMetaCache.label(context, it) } }
+        base.map { it.packageName }.distinct().forEach { runCatching { AppMetaCache.label(context, it) } }
         HLog.i(
             TAG,
-            "init preload: icons=${targets.size} labels(base)=${base.size} " +
+            "init preload: icons=${targets.size} labels(base)=${base.map { it.packageName }.distinct().size} " +
                 "recommended≤$ICON_PRELOAD_COUNT"
         )
     }

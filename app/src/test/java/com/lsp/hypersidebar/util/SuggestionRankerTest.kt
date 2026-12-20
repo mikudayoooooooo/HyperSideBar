@@ -7,6 +7,7 @@ import org.junit.Test
 /**
  * 条件式推荐排序核心单测（计划 §A1 验收）。
  * 口径：final = rom + weight×min(cnt, cap)；source null ⇒ 纯 ROM 序（降级语义）。
+ * 候选集合由调用方显式传入，上下文只加权，不新增成员。
  */
 class SuggestionRankerTest {
 
@@ -60,12 +61,11 @@ class SuggestionRankerTest {
     }
 
     @Test
-    fun `union keeps context-only and rom-only zero entries`() {
+    fun `context-only never enters rom candidates`() {
         val rom = mapOf("rom.zero" to 0, "rom.high" to 50)
         val ctx = mapOf("src" to mapOf("ctx.only" to 1))
         val out = SuggestionRanker.rank(rom, ctx, "src", w, cap)
-        // ctx.only=30 > rom.zero=0；rom.high 仍最高
-        assertEquals(listOf("rom.high", "ctx.only", "rom.zero"), out)
+        assertEquals(listOf("rom.high", "rom.zero"), out)
     }
 
     @Test
@@ -88,11 +88,69 @@ class SuggestionRankerTest {
     @Test
     fun `degenerate inputs do not crash`() {
         assertTrue(SuggestionRanker.rank(emptyMap(), emptyMap(), null, w, cap).isEmpty())
-        assertTrue(SuggestionRanker.rank(emptyMap(), mapOf("s" to mapOf("x" to 1)), "s", w, cap) == listOf("x"))
+        assertTrue(SuggestionRanker.rank(emptyMap(), mapOf("s" to mapOf("x" to 1)), "s", w, cap).isEmpty())
         // 脏包名（非法字符）只是普通字符串，不崩
         assertEquals(
-            listOf("a..b", "z"),
+            listOf("z"),
             SuggestionRanker.rank(mapOf("z" to 0), mapOf("s" to mapOf("a..b" to 1)), "s", w, cap)
+        )
+    }
+
+    @Test
+    fun `explicit candidates are exactly the returned set`() {
+        val candidates = listOf(
+            AppKey("com.zero", 0),
+            AppKey("com.high", 0),
+            AppKey("com.high", 999)
+        )
+        val out = SuggestionRanker.rank(
+            candidates,
+            mapOf("com.zero" to 0, "com.high" to 50),
+            mapOf("src" to mapOf("context.only" to 100, "com.zero" to 1)),
+            "src",
+            w,
+            cap
+        )
+        assertEquals(candidates.toSet(), out.toSet())
+        assertEquals(3, out.size)
+    }
+
+    @Test
+    fun `main and clone share rom score but boost separately by wire`() {
+        val main = AppKey("com.target", 0)
+        val clone = AppKey("com.target", 999)
+        val other = AppKey("com.other", 0)
+        val out = SuggestionRanker.rank(
+            listOf(clone, other, main),
+            mapOf("com.target" to 10, "com.other" to 50),
+            mapOf("src" to mapOf(main.wire to 2, clone.wire to 1)),
+            "src",
+            w,
+            cap
+        )
+        assertEquals(listOf(main, other, clone), out)
+    }
+
+    @Test
+    fun `ties sort by user then package after score keys`() {
+        val candidates = listOf(
+            AppKey("b", 0),
+            AppKey("a", 999),
+            AppKey("a", 0),
+            AppKey("b", 999)
+        )
+        assertEquals(
+            listOf(AppKey("a", 0), AppKey("b", 0), AppKey("a", 999), AppKey("b", 999)),
+            SuggestionRanker.rank(candidates, mapOf("a" to 10, "b" to 10), emptyMap(), null, w, cap)
+        )
+    }
+
+    @Test
+    fun `duplicate candidates are returned once`() {
+        val key = AppKey("com.target", 999)
+        assertEquals(
+            listOf(key),
+            SuggestionRanker.rank(listOf(key, key), mapOf("com.target" to 1), emptyMap(), null, w, cap)
         )
     }
 

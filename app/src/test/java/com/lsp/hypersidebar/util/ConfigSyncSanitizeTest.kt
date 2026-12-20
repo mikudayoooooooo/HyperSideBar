@@ -41,6 +41,22 @@ class ConfigSyncSanitizeTest {
     }
 
     @Test
+    fun keepsCompositeAppKeysInStringAndStringSet() {
+        val wire = "com.a,,user999"
+        val out = sanitizeSyncMap(
+            mapOf(
+                PrefKeys.CACHED_SUGGESTIONS to "[\"com.a\",\"$wire\"]",
+                PrefKeys.CUSTOM_APPS to setOf("com.a", wire)
+            )
+        )
+
+        assertEquals("[\"com.a\",\"$wire\"]", out[PrefKeys.CACHED_SUGGESTIONS])
+        @Suppress("UNCHECKED_CAST")
+        val apps = out[PrefKeys.CUSTOM_APPS] as Set<String>
+        assertEquals(setOf("com.a", wire), apps)
+    }
+
+    @Test
     fun dropsNonStringSetAndOversizedValues() {
         val out = sanitizeSyncMap(
             mapOf(

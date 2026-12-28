@@ -48,4 +48,31 @@ class NativeArrowfixInvariantTest {
             src.contains("arrow CLEANUP")
         )
     }
+
+    @Test
+    fun arrowfixDetectsWindowStateLayout() {
+        val src = nativeSource().readText()
+        // 2026-12-28：8.01.03.1032 把 state 从 self+0xf0 移到 self+0xf8（+0xf0 变为左右缘位）。
+        // 探测缺失会让左缘读到 0 而 SKIP、不补调原函数 ⇒ 返回箭头残留。
+        assertTrue(
+            "缺少 hsb_arrow_layout_detect()（无法区分 +0xf0/+0xf8 布局）",
+            src.contains("hsb_arrow_layout_detect(")
+        )
+        assertTrue(
+            "缺少 OLD(+0xf0) 布局分支",
+            src.contains("HSB_WIN_STATE_OFF_OLD") && src.contains("arrow layout OLD(+0xf0)")
+        )
+        assertTrue(
+            "缺少 NEW(+0xf8) 布局分支（1032 族）",
+            src.contains("HSB_WIN_STATE_OFF_NEW") && src.contains("arrow layout NEW(+0xf8)")
+        )
+        assertTrue(
+            "hsb_arrow_state_release() 必须走探测出的 g_arrow_state_off",
+            src.contains("(w + g_arrow_state_off)")
+        )
+        assertTrue(
+            "装 hook 前必须调用布局探测",
+            src.contains("hsb_arrow_layout_detect(at, a->size)")
+        )
+    }
 }

@@ -1582,14 +1582,34 @@ static struct {
  *          ⇒ 既收干净，又**完全不可能提交 back**。
  * 结论：残根不在"谁拥有 UP"，而在**抬手那一刻的 state 值** —— 我们要的就是那条 state!=1 收尾支。
  *
+ * 2026-12-28 新 ROM 8.01.03.1032 定案（离线反汇编 libapp_launcher.so @0x7697c8，
+ * 及 14 份 OTA APK 布局扫描）：`GestureStubViewWindow` 结构体加宽，**+0xf0 不再是
+ * state 而是左右缘位（0=左 / 1=右，来自 self+0x104，DOWN 时 str w20,[x19,#0xf0]）**，
+ * state 移到 +0xf8（0 idle / 2 armed / 1 started / 4 终态）。旧 arrowfix 读 +0xf0：
+ * 右缘读到 1 ⇒ 误把左右缘位清零并补调原函数（靠 is_finish 恰好 false 才没 back）；
+ * 左缘读到 0 ⇒ SKIP、不补调原函数 ⇒ cancel_back_panel_arrow_scenario 与
+ * GestureBackArrowView::on_swipe_stop 从不执行 ⇒ 返回箭头残留。
+ * 1032 的终态（UP/CANCEL 同支 0x769930）：`ldrb w8,[x19,#0xf8]; cmp w8,#1`；
+ *   · state==1 → 0x769bfc 计算 is_finish = (|Δx| > 55dp) || (速度 > 2.0px/ms)，
+ *     再 0x769e28 分叉：true → on_swipe_stop_direct（提交 back）；false → on_back_cancelled；
+ *   · state!=1 → 0x769a34 ⇒ cancel_back_panel_arrow_scenario + GestureBackArrowView
+ *     ::on_swipe_stop(0,0) + restore_window_width + on_back_cancelled（收箭头且不提交 back）。
+ * 故按**函数体内 A64 指令结构**在装 hook 时探测布局，fail-closed 选 +0xf0 或 +0xf8：
+ * 新布局 = ldrb W?,[x0,#0x104] + str W?,[x19,#0xf0] + ldrb/strb W?,[x19,#0xf8]；
+ * 旧布局（≤8.01.03.308）= ldrb/strb W?,[x19,#0xf0]。两者同时/都没有 ⇒ 关 arrowfix。
+ * 实测 14 份 APK：1032=NEW(+0xf8)，其余 13 份=OLD(+0xf0)，0 拒。
+ *
  * 本档做的事（极小、默认开、可关、写前判值）：
- *   抬手/取消前，若 `[self+0xf0] ∈ {1,2}` 就写成 0（fail-closed：其它值一律不碰），
+ *   抬手/取消前，若 `[self+state_off] ∈ {1,2}` 就写成 0（fail-closed：其它值一律不碰），
  *   于是原函数的终态支落到 0x6fd5c4 收尾支：
  *     · recover=1（UP 放行）→ 原函数自己就跑收尾，不需要额外调用；
  *     · recover=0（UP 被我们吞掉）→ stub 里补调一次原函数（`g_arrow_due`），收尾照跑。
  * `debug.hsb.native.arrowfix`：1=开（默认）；0=关（只观测、不写、不补调）。 */
 #define HSB_ARROWFIX_PROP   "debug.hsb.native.arrowfix"
-#define HSB_WIN_STATE_OFF   0xf0ull   /* GestureStubViewWindow 手势状态字节（= helper+0x30） */
+#define HSB_WIN_STATE_OFF_OLD 0xf0ull  /* ≤8.01.03.308：手势状态字节（= helper+0x30） */
+#define HSB_WIN_STATE_OFF_NEW 0xf8ull  /* ≥8.01.03.1032：+0xf0 变为左右缘位，state 移至 +0xf8 */
+/* 0 = 布局未识别，arrowfix 一律拒写（fail-closed）；hsb_arrow_layout_detect 装 hook 时定。 */
+static uint64_t g_arrow_state_off;
 #define HSB_WIN_STATE_IDLE  0u
 #define HSB_WIN_STATE_START 1u        /* started：箭头已亮，而终态支"只清状态"的那一档 */
 #define HSB_WIN_STATE_ARMED 2u        /* DOWN 之后：还没 start */
@@ -1612,16 +1632,17 @@ static int hsb_arrowfix_value(void) {
 static int hsb_arrow_state_release(void) {
     if (!hsb_arrowfix_value()) return 0;
     uintptr_t w = g_back_ctx.window;
-    if (!w) return 0;
-    volatile uint8_t *p = (volatile uint8_t *) (w + HSB_WIN_STATE_OFF);
+    if (!w || !g_arrow_state_off) return 0;
+    volatile uint8_t *p = (volatile uint8_t *) (w + g_arrow_state_off);
     uint8_t cur = *p;
     if (cur != (uint8_t) HSB_WIN_STATE_START && cur != (uint8_t) HSB_WIN_STATE_ARMED) {
         return 0;   /* idle / 其它：没有箭头悬着，别乱写（fail-closed） */
     }
     *p = (uint8_t) HSB_WIN_STATE_IDLE;
     uint32_t n = __atomic_add_fetch(&g_supp.arrow_fix, 1u, __ATOMIC_RELAXED);
-    LOGI("arrow FIX #%u state[%p]=%u→0（抬手前强制走 launcher 自己的 state!=1 收尾："
-         "收箭头 + 收面板，不提交 back）", n, (void *) (w + HSB_WIN_STATE_OFF), (unsigned) cur);
+    LOGI("arrow FIX #%u state[%p]=%u→0 off=0x%llx（抬手前强制走 launcher 自己的 state!=1 收尾："
+         "收箭头 + 收面板，不提交 back）", n, (void *) (w + g_arrow_state_off), (unsigned) cur,
+         (unsigned long long) g_arrow_state_off);
     return 1;
 }
 
@@ -2350,8 +2371,54 @@ static void hsb_aux3_save_backup(const char *name, void *backup) {
     }
 }
 
+/* 装 hook 前按 handle_back_gesture 的 A64 指令结构探测 GestureStubViewWindow 布局，
+ * fail-closed 决定 arrowfix 写 +0xf0 还是 +0xf8（2026-12-28，1032 构建定案）。
+ * 只在未打补丁的原文上扫（hsb_install_at 调 hook_func 之前），且必须整段落在可执行段内。
+ * 两种布局特征同时命中或都没命中 ⇒ g_arrow_state_off=0，arrowfix 完全不写。 */
+static void hsb_arrow_layout_detect(uintptr_t at, uint64_t size) {
+    g_arrow_state_off = 0;
+    uint64_t scan = size > 0x1000ull ? 0x1000ull : size;
+    if (!at || scan < 64ull || !hsb_in_exec(at, (size_t) scan)) {
+        LOGI("arrow layout REFUSE: target=%p scan=%llu 不在可执行段内（arrowfix 关闭）",
+             (void *) at, (unsigned long long) scan);
+        return;
+    }
+    const volatile uint32_t *code = (const volatile uint32_t *) at;
+    unsigned side_load = 0, side_store = 0, state_f8 = 0, old_f0 = 0;
+    for (uint64_t i = 0; i + 4 <= scan; i += 4) {
+        uint32_t w = code[i / 4];
+        /* ldrb W?,[x0,#0x104]：左右缘位 0/1 从窗口对象读出 */
+        if ((w & 0xFFFFFFE0u) == 0x39441000u) side_load++;
+        /* str W?,[x19,#0xf0]：把左右缘位写进 self+0xf0（新布局独有） */
+        if ((w & 0xFFFFFFE0u) == 0xB900F260u) side_store++;
+        /* ldrb/strb W?,[x19,#0xf8]：新布局的手势状态字节 */
+        if ((w & 0xFFFFFE00u) == 0x3943E200u || (w & 0xFFFFFE00u) == 0x3903E200u) state_f8++;
+        /* ldrb/strb W?,[x19,#0xf0]：旧布局的手势状态字节 */
+        if (((w & 0xFFC00000u) == 0x39000000u || (w & 0xFFC00000u) == 0x39400000u) &&
+            ((w >> 10) & 0xfffu) == 0xf0u && ((w >> 5) & 31u) == 19u) old_f0++;
+    }
+    int is_new = side_load > 0 && side_store > 0 && state_f8 > 0;
+    int is_old = old_f0 > 0;
+    if (is_new && !is_old) {
+        g_arrow_state_off = HSB_WIN_STATE_OFF_NEW;
+        LOGI("arrow layout NEW(+0xf8) @%p: side_load=%u side_store=%u state_f8=%u old_f0=%u",
+             (void *) at, side_load, side_store, state_f8, old_f0);
+    } else if (is_old && !is_new) {
+        g_arrow_state_off = HSB_WIN_STATE_OFF_OLD;
+        LOGI("arrow layout OLD(+0xf0) @%p: side_load=%u side_store=%u state_f8=%u old_f0=%u",
+             (void *) at, side_load, side_store, state_f8, old_f0);
+    } else {
+        LOGI("arrow layout REFUSE @%p: side_load=%u side_store=%u state_f8=%u old_f0=%u"
+             "（歧义或无特征，arrowfix 关闭）",
+             (void *) at, side_load, side_store, state_f8, old_f0);
+    }
+}
+
 static void hsb_install_at(const HsbLauncherAnchor *a, uintptr_t at, uintptr_t base,
                            const char *how, int secondary) {
+    if (secondary == 0 && a && strcmp(a->name, "handle_back_gesture") == 0) {
+        hsb_arrow_layout_detect(at, a->size);
+    }
     void *backup = NULL;
     void *stub = secondary == 2 ? hsb_aux3_stub_for(a->name)
                      : secondary == 1 ? (void *) hsb_stub_pilfer
@@ -4407,7 +4474,7 @@ Java_com_lsp_hypersidebar_util_NativeProbe_report(JNIEnv *env, jclass clazz) {
              "latch=%u pblk=%u ppass=%u\n"
              "suppress: on=%d seen=%u inband=%u confirmed=%u reset=%u dwelled=%u would=%u "
              "swallow=%u ev=%u cancelp=%u geomx=%u (侧滑线 S3 抑制档)\n"
-             "arrowfix: on=%d fixed=%u cleaned=%u (抬手/取消前把 self+0xf0 的 1/2 打成 0 "
+             "arrowfix: on=%d fixed=%u cleaned=%u off=0x%llx (抬手/取消前把 self+off 的 1/2 打成 0 "
              "⇒ 走 launcher 自己的 state!=1 收尾支：收箭头、不收 back)\n"
              "hook: lib=%s reason=%s",
              g_report.process[0] ? g_report.process : "(unknown)",
@@ -4430,6 +4497,7 @@ Java_com_lsp_hypersidebar_util_NativeProbe_report(JNIEnv *env, jclass clazz) {
              g_supp.dwelled, g_supp.would, g_supp.swallow, g_supp.swallow_ev, g_supp.cancel_pass,
              g_supp.geom_bad,
              hsb_arrowfix_value(), g_supp.arrow_fix, g_supp.arrow_clean,
+              (unsigned long long) g_arrow_state_off,
              g_hook.lib_path[0] ? g_hook.lib_path : "-",
              g_hook.reason[0] ? g_hook.reason : "-");
     return (*env)->NewStringUTF(env, buf);

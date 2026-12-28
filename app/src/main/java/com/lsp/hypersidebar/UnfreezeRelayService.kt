@@ -205,9 +205,14 @@ class UnfreezeRelayService : Service() {
         HLog.i(TAG, "[${trace ?: "-"}] shortcut relay: id=${shortcut.id} kind=${shortcut.kind}")
         val noBridge = data.getBoolean(PrefKeys.RELAY_LAUNCH_EXTRA_NO_BRIDGE, false) ||
             runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
+        // 模块进程恒过不了 checkAuthority，带 options 的小窗直启必须留在 :ui；这里
+        // 只把模式位透传给活动路径（其 freeformEnabled 分支在模块进程恒不达）与 root 反查
+        // 的 --windowingMode 5（SHORTCUT_ID 在此消费）。
+        val useFreeform = data.getBoolean(PrefKeys.RELAY_LAUNCH_EXTRA_FREEFORM, false)
         val result = ShortcutLauncher.launch(
             this, shortcut, DefaultLaunchStrategy(),
-            allowRootFallback = true, launcherBridgeAbsent = noBridge
+            allowRootFallback = true, launcherBridgeAbsent = noBridge,
+            freeformEnabled = useFreeform
         )
         val ok = result is com.lsp.hypersidebar.util.LaunchResult.Success
         val reason = (result as? com.lsp.hypersidebar.util.LaunchResult.Failure)

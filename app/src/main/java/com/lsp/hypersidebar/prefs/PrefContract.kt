@@ -60,6 +60,24 @@ object PrefKeys {
      *  默认关（opt-in）——这是"系统没有的行为"，装完模块不该悄悄改变点空白的结果。 */
     const val FREEFORM_BLANK_TAP_ENABLED = "freeformBlankTapEnabled"
 
+    /**
+     * 悬停切换打开方式 · 总开关（2026-12-23 拍板，默认关；取代 12-20 的快捷方式小窗单开关——
+     * 该键从未发布，直接改名换义，不留迁移）：
+     * 开启后，扇形选中项在图标上停留超过 [HOVER_MODE_SWITCH_MS] 后松开，改用与子开关基础模式
+     * 相反的方式打开（小窗↔全屏），选中框与标题在翻转成立时变色提示。总开关关 = 旧行为：
+     * 应用小窗、快捷方式全屏（两个子开关均不生效）。
+     */
+    const val HOVER_MODE_SWITCH_ENABLED = "hoverModeSwitchEnabled"
+
+    /** 应用（扇形环）基础打开方式：true=小窗（默认），false=全屏。长悬停翻转取反。 */
+    const val APP_DEFAULT_FREEFORM = "appDefaultFreeform"
+
+    /** 快捷方式（快捷栏）基础打开方式：true=小窗，false=全屏（默认）。长悬停翻转取反。 */
+    const val SHORTCUT_DEFAULT_FREEFORM = "shortcutDefaultFreeform"
+
+    /** 悬停翻转判定时间（ms）：自选中项高亮起计时，到时翻转成立（独立可调，与呼出 dwell 无关）。 */
+    const val HOVER_MODE_SWITCH_MS = "hoverModeSwitchMs"
+
     /** 命中后的动作档：取值见下方 FREEFORM_BLANK_TAP_MODE_*；默认 mini（缩小/最小化）。
      *  为何默认 mini：mini 三代同名同签名（`fromFreeformToMini(I)V`）最可移植，且语义是
      *  "挂起"而不是"关掉"；close 在 OS2 没有单任务关闭 API，会退化成 minimizeTask（=退出小窗）。 */
@@ -229,6 +247,8 @@ object PrefKeys {
      * 缺省 false = 旧行为（先试桥），OS2/OS3 零变化。
      */
     const val RELAY_LAUNCH_EXTRA_NO_BRIDGE = "noBridge"
+    /** root 代发打开方式（同 SHORTCUT_ID_LAUNCH_EXTRA_FREEFORM 口径，Binder Bundle 独立键） */
+    const val RELAY_LAUNCH_EXTRA_FREEFORM = "freeform"
 
     /** root 代发结果回告（模块 App → :ui，失败 toast 前台；内容同时落 LAST_RELAY_RESULT 供自检报告） */
     const val ACTION_RELAY_RESULT = "com.lsp.hypersidebar.action.RELAY_RESULT"
@@ -252,6 +272,8 @@ object PrefKeys {
     const val FAN_EXTRA_OPEN_PANEL = "openPanel"
     /** 呼出扇形时的前台应用（C3 source 穿线；缺省=未知，:ui 侧不记上下文） */
     const val FAN_EXTRA_SOURCE = "source"
+    /** 打开方式（悬停翻转后解析出的有效模式随 relay 穿线；缺省=true=既有小窗口径） */
+    const val FAN_EXTRA_FREEFORM_MODE = "freeformMode"
 
     // ===== root 代发结果回告（模块 App → :ui）extra 键（ShortcutRelayReceiver 写、FreeformRelayHook 读）=====
     const val RELAY_RESULT_EXTRA_OK = "ok"
@@ -293,6 +315,9 @@ object PrefKeys {
     const val SHORTCUT_ID_LAUNCH_REQUEST = "com.lsp.hypersidebar.action.SHORTCUT_ID_LAUNCH"
     const val SHORTCUT_ID_LAUNCH_EXTRA_PKG = "pkg"
     const val SHORTCUT_ID_LAUNCH_EXTRA_ID = "sid"
+    /** 代发打开方式：true=小窗（:ui 已取好的 ActivityOptions bundle 随本广播透传） */
+    const val SHORTCUT_ID_LAUNCH_EXTRA_FREEFORM = "freeform"
+    const val SHORTCUT_ID_LAUNCH_EXTRA_OPTIONS = "optionsBundle"
     /** 代发目标=hook 宿主（默认桌面进程） */
     const val SHORTCUT_ID_LAUNCH_TARGET = HostPackages.HOME
 
@@ -469,6 +494,16 @@ object LayoutDefaults {
      *  动作默认 mini（缩小/挂起）——三代同名同签名，比 close 可移植，语义也不是"关掉"。 */
     const val FREEFORM_BLANK_TAP_ENABLED = false
     const val FREEFORM_BLANK_TAP_MODE_DEFAULT = PrefKeys.FREEFORM_BLANK_TAP_MODE_MINI
+
+    /** 悬停切换打开方式默认值：总开关关（opt-in）；子开关默认 = 旧行为（应用小窗、快捷全屏）。 */
+    const val HOVER_MODE_SWITCH_ENABLED = false
+    const val APP_DEFAULT_FREEFORM = true
+    const val SHORTCUT_DEFAULT_FREEFORM = false
+    /** 悬停翻转默认 500ms（issue #19 建议值）；滑条量程单一来源，UI 禁止内联。 */
+    const val HOVER_MODE_SWITCH_MS = 500
+    const val HOVER_MODE_SWITCH_MIN_MS = 250
+    const val HOVER_MODE_SWITCH_MAX_MS = 2000
+    const val HOVER_MODE_SWITCH_STEP_MS = 50
 
     /** 动作档取值顺序 = 设置页下拉的下标映射（**不得在 UI 里内联**该顺序）。 */
     val FREEFORM_BLANK_TAP_MODE_VALUES = listOf(

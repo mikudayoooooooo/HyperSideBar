@@ -513,10 +513,21 @@ class EdgeGestureHook(
                                         why = "LauncherApps unavailable"
                                     } else {
                                         // API 35+ 起 startShortcut 返回 void，失败抛异常
-                                        //（runCatching 外层兜住 SecurityException 等）
+                                        //（runCatching 外层兜住 SecurityException 等）。
+                                        // 小窗模式时把 :ui 取好的 options bundle 透传（服务端
+                                        // fromBundle→ATMS 原样转发，已离线坐实）；全屏恒 null。
+                                        val wantFreeform = intent.getBooleanExtra(
+                                            PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_FREEFORM, false
+                                        )
+                                        @Suppress("DEPRECATION")
+                                        val optionsBundle = if (wantFreeform) {
+                                            intent.getBundleExtra(
+                                                PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_OPTIONS
+                                            )
+                                        } else null
                                         la.startShortcut(
                                             pkg, sid, null as android.graphics.Rect?,
-                                            null as android.os.Bundle?, user
+                                            optionsBundle, user
                                         )
                                         ok = true
                                     }

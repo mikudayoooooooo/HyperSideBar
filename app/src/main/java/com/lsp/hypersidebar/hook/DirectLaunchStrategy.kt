@@ -23,6 +23,7 @@ import com.lsp.hypersidebar.util.UnfreezeBridge
 import com.lsp.hypersidebar.util.RelayToken
 import com.lsp.hypersidebar.util.Trace
 import com.lsp.hypersidebar.util.ShortcutAction
+import com.lsp.hypersidebar.util.LaunchModePolicy
 import com.lsp.hypersidebar.util.ShortcutKind
 import com.lsp.hypersidebar.util.ShortcutLauncher
 import com.lsp.hypersidebar.util.ShortcutRelayBridge
@@ -44,11 +45,18 @@ class DirectLaunchStrategy(
     private val remotePrefs: SharedPreferences
 ) : FanLaunchStrategy {
 
-    override fun launchFreeform(context: Context, pkg: String, source: String?, userId: Int) {
-        FreeformLauncher.launch(context, pkg, source, userId)
+    override fun launchFreeform(
+        context: Context, pkg: String, source: String?, userId: Int, useFreeform: Boolean
+    ) {
+        // 打开方式已由上层解析（总开关/子开关/悬停翻转）：useFreeform=false 时全屏直启
+        if (useFreeform) {
+            FreeformLauncher.launch(context, pkg, source, userId)
+        } else {
+            FreeformLauncher.launchFullscreen(context, pkg, source, userId)
+        }
     }
 
-    override fun launchAllApps(context: Context, source: String?) {
+    override fun launchAllApps(context: Context, source: String?, useFreeform: Boolean) {
         // 资格名单“下一次打开更新”（2026-11-05）：本次启动用旧缓存，后台刷新供下次使用。
         // 必须在启动路径之外完成——ROM 反射约 0.7–1s，主线程等不起。
         com.lsp.hypersidebar.util.FreeformEligibility.refreshAsync(context)
@@ -56,10 +64,7 @@ class DirectLaunchStrategy(
         // 反射可用；模块进程是普通 App，被 hidden API blocklist 拒绝（实测 denied），
         // 面板进程内的 DataLoader 永远拿不到建议列表
         val list = ArrayList(com.lsp.hypersidebar.util.DataLoader.loadApps(context))
-        FreeformLauncher.launchSelfFreeform(
-            context,
-            com.lsp.hypersidebar.ui.allapps.AllAppsActivity::class.java
-        ) { intent ->
+        val configure: (Intent) -> Unit = { intent ->
             intent.putStringArrayListExtra(
                 com.lsp.hypersidebar.ui.allapps.AllAppsActivity.EXTRA_SUGGESTIONS, list
             )
@@ -71,6 +76,12 @@ class DirectLaunchStrategy(
                 intent, com.lsp.hypersidebar.util.RelayToken.read(remotePrefs)
             )
         }
+        val panelActivity = com.lsp.hypersidebar.ui.allapps.AllAppsActivity::class.java
+        if (useFreeform) {
+            FreeformLauncher.launchSelfFreeform(context, panelActivity, configure)
+        } else {
+            FreeformLauncher.launchSelfFullscreen(context, panelActivity, configure)
+        }
     }
 
     override fun openNativePanel(context: Context) {
@@ -81,7 +92,7 @@ class DirectLaunchStrategy(
         HLog.i(TAG, "openNativePanel: broadcast sent")
     }
 
-    override fun launchShortcut(context: Context, shortcut: ShortcutAction) {
+    override fun launchShortcut(context: Context, shortcut: ShortcutAction, useFreeform: Boolean) {
         // QS_TILE 首选 SystemUI hook 直点（数据层 QSTile.click，无面板状态门禁、
         // 零可见动作；2026-09-05 源码定位+真机测试矩阵定案）。hook 不在（未加作用域/
         // ROM 漂移）或磁贴不在当前 QS → 回退模块 App root 代发（expand-settings 三连，
@@ -126,7 +137,10 @@ class DirectLaunchStrategy(
         }
 
         // SHORTCUT_ID（动态/固定快捷方式，2026-09-08）：目标 intent 对非桌面不可见，
-        // validate 无从谈起；本进程无桌面角色——launcher 进程桥 startShortcut 代发
+        // validate 无从谈起；本进程无桌面角色——launcher 进程桥 startShortcut 代发。
+        // 小窗模式时本进程先取 ROM options bundle（pkg 由 ShortcutInfo.activity 给出），
+        // 随广播透传给 launcher 桥；取不到（无资格/不可缩放）则按全屏桥，OS4 走 root 时
+        // 由模块进程按 --windowingMode 5 落小窗（模式经 relay 的 useFreeform 穿线）。
         if (shortcut.kind == ShortcutKind.SHORTCUT_ID) {
             val appCtx0 = context.applicationContext
             Thread {
@@ -135,17 +149,28 @@ class DirectLaunchStrategy(
                 // 本进程只试桥（allowRootFallback=false 跳过 su 探测），失败即转发
                 // relay（与 QS_TILE 磁贴回退同通道）；OS3 桥永远成功，relay 不触发。
                 val token = RelayToken.read(remotePrefs)
+                val freeformBundle = if (useFreeform &&
+                    LaunchModePolicy.canAttemptFreeform(shortcut.kind)
+                ) {
+                    shortcut.packageName?.let { pkg ->
+                        FreeformLauncher.getFreeformOptionsBundle(appCtx0, pkg)
+                    }
+                } else null
                 val result = ShortcutLauncher.launchShortcutId(
                     appCtx0, shortcut, token, allowRootFallback = false,
-                    launcherBridgeAbsent = launcherBridgeAbsent()
+                    launcherBridgeAbsent = launcherBridgeAbsent(),
+                    useFreeform = useFreeform,
+                    freeformOptions = freeformBundle
                 )
                 // 2026-11-12：root 代发改 bind（bind 保活模块 App，避免 SmartPower 5s 冻结
                 // 把 su 冻死）；bind 不可用才回退旧广播。
                 var outcome: ShortcutRelayBridge.Outcome? = null
                 var relayed = false
                 if (result is LaunchResult.Failure) {
-                    outcome = ShortcutRelayBridge.launchBlocking(appCtx0, shortcut, token)
-                    if (outcome == null) relayed = relayLaunchToModule(appCtx0, shortcut)
+                    outcome = ShortcutRelayBridge.launchBlocking(
+                        appCtx0, shortcut, token, useFreeform = useFreeform
+                    )
+                    if (outcome == null) relayed = relayLaunchToModule(appCtx0, shortcut, useFreeform)
                 }
                 Handler(Looper.getMainLooper()).post {
                     runCatching {
@@ -172,11 +197,13 @@ class DirectLaunchStrategy(
         // 这些分支此前在 :ui 接收器主线程上执行（M09）。统一挪到后台线程，
         // toast 回主线程；relay 广播可从后台线程发。
         val appCtx = context.applicationContext
-        Thread { launchShortcutDirect(appCtx, shortcut) }.start()
+        Thread { launchShortcutDirect(appCtx, shortcut, useFreeform) }.start()
     }
 
     /** [launchShortcut] 的非 QS/非 SHORTCUT_ID 路径（后台线程；M09 主线程 su 隔离）。 */
-    private fun launchShortcutDirect(context: Context, shortcut: ShortcutAction) {
+    private fun launchShortcutDirect(
+        context: Context, shortcut: ShortcutAction, useFreeform: Boolean
+    ) {
         // 非 exported 目标预检失败时直接转发模块 App 代发（§2.4 实测定案）：
         // 本进程（:ui，平台签名特权；uid=1000/system，0918 ps+dumpsys 定案）startActivityAsUser 对启动不了的目标静默假成功
         // （不抛异常、实际不启动，无法靠异常触发 root 回退），且本进程无 su 授权；
@@ -198,7 +225,11 @@ class DirectLaunchStrategy(
             }
         }
 
-        val result = ShortcutLauncher.launch(context, shortcut, SystemLaunchStrategy())
+        // useFreeform 已含总开关/子开关/悬停翻转的解析；此处只做类型资格复核（活动类才尝试小窗）
+        val freeformEnabled = useFreeform && LaunchModePolicy.canAttemptFreeform(shortcut.kind)
+        val result = ShortcutLauncher.launch(
+            context, shortcut, SystemLaunchStrategy(), freeformEnabled = freeformEnabled
+        )
         // service 拉起无界面反馈，toast 显式提醒（PRD §7.3.2）
         if (shortcut.kind == ShortcutKind.SERVICE && result is LaunchResult.Success) {
             Handler(Looper.getMainLooper()).post {
@@ -266,7 +297,9 @@ class DirectLaunchStrategy(
 
     /** :ui → 模块 App root 代发：完整 ShortcutAction JSON 随广播携带（接收端无需读 prefs）。
      *  显式组件寻址（接收端无 intent-filter，action 寻址匹配不上会被静默丢弃）。 */
-    private fun relayLaunchToModule(context: Context, shortcut: ShortcutAction): Boolean {
+    private fun relayLaunchToModule(
+        context: Context, shortcut: ShortcutAction, useFreeform: Boolean = false
+    ): Boolean {
         return runCatching {
             val intent = Intent(PrefKeys.RELAY_LAUNCH_ACTION).apply {
                 // 包名=applicationId（迭代五已迁 io.github.mikudayoooooooo.hypersidebar），
@@ -282,6 +315,7 @@ class DirectLaunchStrategy(
                 )
                 putExtra(com.lsp.hypersidebar.util.Trace.EXTRA, com.lsp.hypersidebar.util.Trace.current)
                 putExtra(PrefKeys.RELAY_LAUNCH_EXTRA_NO_BRIDGE, launcherBridgeAbsent())
+                putExtra(PrefKeys.RELAY_LAUNCH_EXTRA_FREEFORM, useFreeform)
                 RelayToken.attach(this, RelayToken.read(remotePrefs))
             }
             context.sendBroadcast(intent)

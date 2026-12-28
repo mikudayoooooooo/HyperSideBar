@@ -1,6 +1,7 @@
 package com.lsp.hypersidebar.util
 
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
@@ -65,6 +66,131 @@ object FreeformLauncher {
         // com.miui.freeform.FreeformUtil 在任何进程都 ClassNotFound——旧"优先路径"从未生效，
         // 只贡献每次启动一条异常栈噪音，已移除
         tryMiuiMultiWindow(context, packageName, clsName, source, userId)
+    }
+
+    /** 取 ROM 小窗 options bundle（供 SHORTCUT_ID launcher 桥透传）；
+     *  无资格返回 null。调用方须是 :ui（system uid），模块进程恒被 checkAuthority 拒。 */
+    fun getFreeformOptionsBundle(context: Context, targetPkg: String): android.os.Bundle? =
+        runCatching {
+            val cls = Class.forName(MIUI_MULTI_WINDOW_UTILS)
+            getActivityOptions(cls, context, targetPkg)?.toBundle()
+        }.getOrNull()
+
+    /**
+     * 快捷方式小窗（有效模式为小窗时）的活动类启动（[ShortcutLauncher] 专用，:ui 进程内调用）：
+     * 保留调用方已构造好的 Intent（快捷方式原有 action/extras/flags），只补 ROM 的
+     * 小窗 options 后经 `startActivityAsUser` 启动。与 [launch] 同一资格口径
+     * （`getActivityOptions(ctx, targetPkg, true)`）；取不到 options 或启动异常返回 false，
+     * 由调用方落回既有全屏路径（不在这里 toast）。
+     */
+    fun startActivityFreeform(context: Context, intent: Intent, targetPkg: String): Boolean {
+        val bundle = getFreeformOptionsBundle(context, targetPkg) ?: return false
+        return runCatching {
+            val method = context.javaClass.getMethod(
+                START_ACTIVITY_AS_USER,
+                Intent::class.java, android.os.Bundle::class.java, UserHandle::class.java
+            )
+            method.invoke(context, intent, bundle, Process.myUserHandle())
+            true
+        }.getOrElse {
+            HLog.w(TAG, "startActivityFreeform failed: ${it.message}")
+            false
+        }
+    }
+
+    /**
+     * 目标 Activity 自身是否允许缩放（快捷方式小窗的前置过滤）：
+     * 读 `ActivityInfo.resizeMode` 并交 `ActivityInfo.isResizeableMode(int)`（均为 hidden API，
+     * 经反射；:ui 进程可读）。查询/反射失败返回 true——不拦，交给 options + ATMS 裁决。
+     */
+    fun isActivityResizeable(context: Context, component: ComponentName): Boolean {
+        val info = runCatching { context.packageManager.getActivityInfo(component, 0) }.getOrNull()
+            ?: return true
+        return runCatching {
+            val mode = android.content.pm.ActivityInfo::class.java
+                .getField("resizeMode").getInt(info)
+            val m = android.content.pm.ActivityInfo::class.java
+                .getMethod("isResizeableMode", Int::class.javaPrimitiveType)
+            m.invoke(null, mode) as? Boolean ?: true
+        }.getOrDefault(true)
+    }
+
+    /**
+     * 全屏启动应用（悬停翻转到全屏的执行端，与 [launch] 的小窗路径同解析、只差 options）。
+     * 只带 `NEW_TASK`（同 [tryMiuiMultiWindow] 的任务亲和结论）；双开目标带 ROM 的
+     * 跨用户启动许可 extra。解析失败时与 [launch] 同口径 toast，不静默。
+     * @param source 呼出扇形时冻结的前台应用（记录口径同 [launch]）。
+     */
+    fun launchFullscreen(
+        context: Context,
+        packageName: String,
+        source: String? = null,
+        userId: Int = AppKey.MAIN_USER_ID
+    ) {
+        if (!AppKey.isSupported(userId)) {
+            HLog.w(TAG, "launchFullscreen rejected invalid userId: ${targetLog(packageName, userId)}")
+            toastOnMain(context, "无法打开 $packageName：不支持的用户身份")
+            return
+        }
+        val clsName = getMainActivityForUser(context, packageName, userId)
+        if (clsName == null) {
+            HLog.w(TAG, "launchFullscreen: cannot resolve main activity: ${targetLog(packageName, userId)}")
+            toastOnMain(context, "无法打开 ${displayName(packageName, userId)}：找不到入口 Activity")
+            return
+        }
+        val intent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            setClassName(packageName, clsName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (userId == AppKey.XSPACE_USER_ID) {
+                putExtra(PrefKeys.LAUNCH_EXTRA_AUTH_TO_CALL_XSPACE, true)
+            }
+        }
+        runCatching {
+            val method = context.javaClass.getMethod(
+                START_ACTIVITY_AS_USER,
+                Intent::class.java, UserHandle::class.java
+            )
+            method.invoke(context, intent, targetUserHandle(userId))
+            HLog.i(
+                TAG,
+                "fullscreen launch ok: ${targetLog(packageName, userId, clsName)}"
+            )
+            if (source != null && source != MODULE_PACKAGE) {
+                val recorded = ContextLaunchLog.record(
+                    context.contentResolver, source, AppKey(packageName, userId).wire
+                )
+                if (recorded) {
+                    DataLoader.updateContextCounts(
+                        ContextLaunchLog.countsAll(ContextLaunchLog.read(context.contentResolver))
+                    )
+                }
+                HLog.i(TAG, "ctx recorded(fullscreen): $source->$packageName ok=$recorded")
+            }
+        }.onFailure {
+            HLog.e(TAG, "fullscreen launch failed: ${it.message}")
+            toastOnMain(context, "启动失败：${displayName(packageName, userId)}")
+        }
+    }
+
+    /**
+     * 以全屏打开本模块的 Activity（全部应用面板翻转到全屏的执行端；构造与降级路径与小窗版一致）。
+     */
+    fun launchSelfFullscreen(
+        context: Context,
+        activity: Class<*>,
+        configure: ((Intent) -> Unit)? = null
+    ) {
+        val intent = Intent().apply {
+            setClassName(MODULE_PACKAGE, activity.name)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            configure?.invoke(this)
+        }
+        runCatching { context.startActivity(intent) }
+            .onFailure {
+                HLog.e(TAG, "own activity fullscreen launch failed: ${it.message}")
+                toastOnMain(context, "面板启动失败：${it.message}")
+            }
     }
 
     /**

@@ -283,15 +283,26 @@ class FreeformRelayHook(
                         }
                         intent.getBooleanExtra(PrefKeys.FAN_EXTRA_ALL_APPS, false) -> {
                             val source = intent.getStringExtra(PrefKeys.FAN_EXTRA_SOURCE)
-                            HLog.i(TAG, "[${trace ?: "-"}] relay: allApps src=${source ?: "-"}")
-                            strategy.launchAllApps(ctx, source)
+                            val useFreeform =
+                                intent.getBooleanExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, true)
+                            HLog.i(
+                                TAG,
+                                "[${trace ?: "-"}] relay: allApps src=${source ?: "-"} freeform=$useFreeform"
+                            )
+                            strategy.launchAllApps(ctx, source, useFreeform)
                         }
                         intent.getStringExtra(PrefKeys.FAN_EXTRA_SHORTCUT) != null -> {
                             val json = intent.getStringExtra(PrefKeys.FAN_EXTRA_SHORTCUT) ?: return
                             runCatching {
                                 val action = com.lsp.hypersidebar.util.ShortcutAction.fromJson(JSONObject(json))
-                                HLog.i(TAG, "[${trace ?: "-"}] relay: shortcut id=${action.id}")
-                                strategy.launchShortcut(ctx, action)
+                                val useFreeform = intent.getBooleanExtra(
+                                    PrefKeys.FAN_EXTRA_FREEFORM_MODE, false
+                                )
+                                HLog.i(
+                                    TAG,
+                                    "[${trace ?: "-"}] relay: shortcut id=${action.id} freeform=$useFreeform"
+                                )
+                                strategy.launchShortcut(ctx, action, useFreeform)
                             }.onFailure { HLog.e(TAG, "relay: bad shortcut payload: ${it.message}") }
                         }
                         intent.getStringExtra(PrefKeys.FAN_EXTRA_PKG) != null -> {
@@ -305,9 +316,14 @@ class FreeformRelayHook(
                             }
                             HLog.i(
                                 TAG,
-                                "[${trace ?: "-"}] relay: freeform pkg=$pkg user=$userId src=${source ?: "-"}"
+                                "[${trace ?: "-"}] relay: freeform pkg=$pkg user=$userId " +
+                                    "src=${source ?: "-"} freeform=" +
+                                    intent.getBooleanExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, true)
                             )
-                            strategy.launchFreeform(ctx, pkg, source, userId)
+                            strategy.launchFreeform(
+                                ctx, pkg, source, userId,
+                                intent.getBooleanExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, true)
+                            )
                         }
                     }
                 }

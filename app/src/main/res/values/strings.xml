@@ -58,6 +58,11 @@
     <string name="freeform_mode_close">关闭小窗</string>
     <string name="freeform_mode_pin">贴边悬挂</string>
     <string name="freeform_takeover_title">轻点不穿透</string>
+    <string name="hover_mode_switch_title">悬停切换打开方式</string>
+    <string name="hover_mode_switch_summary">在图标上停留够久松开，改用另一种方式打开</string>
+    <string name="app_default_freeform_title">应用默认小窗</string>
+    <string name="shortcut_default_freeform_title">快捷方式默认小窗</string>
+    <string name="hover_mode_switch_ms_title">切换所需悬停</string>
     <string name="fan_background_section">扇形背景</string>
     <string name="trigger_dwell_title">呼出停顿</string>
     <string name="fan_persistent_title">松手后保持</string>

@@ -96,9 +96,11 @@ internal fun FanMenuCompose(
     /** 屏幕像素尺寸：采样壁纸按窗口原点 + 屏幕尺寸还原到窗口本地系（与桌面真实壁纸对齐）。 */
     wallpaperDisplay: IntSize,
     exitTick: Int,
+    /** 悬停翻转是否成立（宿主计时置位）：成立时选中框/标题变色（见 colors.altBackgroundColor/altForegroundColor）。 */
+    altModeArmed: Boolean = false,
     onExitFinished: () -> Unit,
-    onAppSelected: (FanAppInfo) -> Unit,
-    onQuickAppSelected: (FanAppInfo) -> Unit,
+    onAppSelected: (FanAppInfo, Boolean) -> Unit,
+    onQuickAppSelected: (FanAppInfo, Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -199,6 +201,7 @@ internal fun FanMenuCompose(
                     context = context,
                     item = item,
                     isSelected = index == selectedIndex,
+                    altArmed = altModeArmed,
                     iconSize = geometry.iconSize,
                     colors = colors,
                     anchor = anchor,
@@ -211,7 +214,8 @@ internal fun FanMenuCompose(
                 SelectedLabel(
                     item = geometry.items[selectedIndex],
                     iconSize = geometry.iconSize,
-                    colors = colors
+                    colors = colors,
+                    altArmed = altModeArmed
                 )
             }
 
@@ -227,6 +231,7 @@ internal fun FanMenuCompose(
                     geometry = geometry,
                     selectedIndex = selectedQuickIndex,
                     colors = colors,
+                    altArmed = altModeArmed,
                     onQuickAppSelected = onQuickAppSelected
                 )
             }
@@ -236,6 +241,7 @@ internal fun FanMenuCompose(
                 ui = popup.value,
                 colors = colors,
                 density = LocalDensity.current.density,
+                altArmed = altModeArmed,
                 // 弹层背板用自己的材质层，但参数与扇形板**同源**（boardVeilAlpha/boardBlurColors）
                 source = source,
                 fogIntensity = fogIntensity,
@@ -252,6 +258,7 @@ private fun FanAppIcon(
     context: Context,
     item: FanItemLayout,
     isSelected: Boolean,
+    altArmed: Boolean = false,
     iconSize: Float,
     colors: FanThemeColors,
     anchor: Offset,
@@ -263,7 +270,12 @@ private fun FanAppIcon(
     val pxIconSize = iconSize * density
     // 选中只放大、不降未选中的透明度：图标本身的可读性优先于"选中更亮"的层级感
     // （真机反馈 0.75 透明度在亮背景上认不出图标）。选中另有高亮板+描边+应用名标签三重提示
-    val targetScale = if (isSelected) FanVisuals.SELECTED_ICON_SCALE else 1f
+    // 翻转成立再多放一档：颜色变化之外多一层动量提示（animateFloatAsState 平滑过渡）
+    val targetScale = when {
+        isSelected && altArmed -> FanVisuals.SELECTED_ICON_SCALE * FanVisuals.ALT_ICON_EXTRA_SCALE
+        isSelected -> FanVisuals.SELECTED_ICON_SCALE
+        else -> 1f
+    }
     val iconScale by animateFloatAsState(targetValue = targetScale, animationSpec = tween(100))
 
     // 折扇展开：本枚图标从锚点沿半径飞向终位（spring 过冲）+ 按角度次序级联起飞。
@@ -306,7 +318,11 @@ private fun FanAppIcon(
                 modifier = Modifier
                     .fillMaxSize()
                     .squircleSurface(
-                        color = colors.selectionPlateColor,
+                        color = if (altArmed) {
+                            colors.altBackgroundColor.copy(alpha = FanVisuals.SELECTION_PLATE_ALPHA * 0.35f)
+                        } else {
+                            colors.selectionPlateColor
+                        },
                         cornerRadius = (iconSize * FanVisuals.ICON_CORNER_RATIO).dp
                     )
             )
@@ -330,8 +346,8 @@ private fun FanAppIcon(
                 modifier = Modifier
                     .fillMaxSize()
                     .squircleBorder(
-                        width = FanVisuals.SELECTION_BORDER_WIDTH,
-                        color = colors.primary,
+                        width = if (altArmed) FanVisuals.ALT_BORDER_WIDTH else FanVisuals.SELECTION_BORDER_WIDTH,
+                        color = if (altArmed) colors.altForegroundColor else colors.primary,
                         cornerRadius = (iconSize * FanVisuals.ICON_CORNER_RATIO).dp
                     )
             )
@@ -376,7 +392,8 @@ private fun AllAppsEntryIcon(iconSize: Float, colors: FanThemeColors) {
 private fun SelectedLabel(
     item: FanItemLayout,
     iconSize: Float,
-    colors: FanThemeColors
+    colors: FanThemeColors,
+    altArmed: Boolean = false
 ) {
     val density = LocalDensity.current.density
     val pxIconSize = iconSize * density
@@ -398,12 +415,16 @@ private fun SelectedLabel(
             // 描边防隐身：板材质与标签同色系，无边框时标签融进板里（0914 真机反馈）。
             // squircle：surface 外层填充+裁剪，border 内层描边（绘于填充之上）
             .squircleSurface(
-                color = colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
+                color = if (altArmed) colors.altBackgroundColor.copy(alpha = FanVisuals.LABEL_FILL_ALPHA) else colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
                 cornerRadius = FanVisuals.LABEL_CORNER
             )
             .squircleBorder(
                 width = FanVisuals.LABEL_BORDER_WIDTH,
-                color = colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA),
+                color = if (altArmed) {
+                    colors.altForegroundColor.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA + 0.35f)
+                } else {
+                    colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA)
+                },
                 cornerRadius = FanVisuals.LABEL_CORNER
             )
             .padding(horizontal = FanVisuals.LABEL_PADDING_H, vertical = FanVisuals.LABEL_PADDING_V),
@@ -411,7 +432,7 @@ private fun SelectedLabel(
     ) {
         Text(
             text = item.app.appName.ifEmpty { item.app.packageName },
-            color = colors.onSurface,
+            color = if (altArmed) colors.altForegroundColor else colors.onSurface,
             style = MiuixTheme.textStyles.footnote1
         )
     }

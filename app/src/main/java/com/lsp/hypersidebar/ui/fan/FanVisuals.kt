@@ -1,6 +1,7 @@
 package com.lsp.hypersidebar.ui.fan
 
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.graphics.Color
 
 /**
  * 扇形 / 快捷栏的**视觉调参唯一来源**（0921 抽离）。
@@ -31,6 +32,20 @@ internal object FanVisuals {
 
     /** 选中放大倍数（PRD §7.3.2「图标放大 1.25 倍」）；标签避让计算同源。 */
     const val SELECTED_ICON_SCALE = 1.25f
+
+    /**
+     * 悬停翻转成立（issue #19）时的回退色（渲染代码已不直接引用）：
+     * 2026-12-24 莫奈 onPrimaryContainer 实测不可辨，2026-12-25 改独立橙红仍不合口味；
+     * 最终定版（同日）：标题底用莫奈主色、字与框描边用白色（见
+     * `FanThemeColors.altBackgroundColor` / `altForegroundColor`）。
+     */
+    val ALT_MODE_COLOR = Color(0xFF3482FF)
+
+    /** 翻转成立时选中框描边宽度（白色描边加粗到 3.5dp，与常规选中 2dp 拉开）。 */
+    val ALT_BORDER_WIDTH = 3.5.dp
+
+    /** 翻转成立后选中图标的额外放大系数（在 [SELECTED_ICON_SCALE] 之上再乘）。 */
+    const val ALT_ICON_EXTRA_SCALE = 1.08f
 
     /** 选中态描边宽度（绘于图标之上）。 */
     val SELECTION_BORDER_WIDTH = 2.dp

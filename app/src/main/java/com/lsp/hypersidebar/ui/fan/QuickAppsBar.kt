@@ -49,7 +49,8 @@ fun QuickAppsBar(
     geometry: FanGeometry,
     selectedIndex: Int,
     colors: FanThemeColors,
-    onQuickAppSelected: (FanAppInfo) -> Unit
+    altArmed: Boolean = false,
+    onQuickAppSelected: (FanAppInfo, Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val quickApps = geometry.quickApps.take(QUICK_BAR_MAX_ICONS)
@@ -89,12 +90,16 @@ fun QuickAppsBar(
                     // 标签融进板里（真机 0914 "看不到框选效果"）。squircle：surface 外层
                     // 填充+裁剪，border 内层描边（绘于填充之上）
                     .squircleSurface(
-                        color = colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
+                        color = if (altArmed) colors.altBackgroundColor.copy(alpha = FanVisuals.LABEL_FILL_ALPHA) else colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
                         cornerRadius = FanVisuals.LABEL_CORNER
                     )
                     .squircleBorder(
                         width = FanVisuals.LABEL_BORDER_WIDTH,
-                        color = colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA),
+                        color = if (altArmed) {
+                            colors.altForegroundColor.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA + 0.35f)
+                        } else {
+                            colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA)
+                        },
                         cornerRadius = FanVisuals.LABEL_CORNER
                     )
                     .padding(horizontal = FanVisuals.LABEL_PADDING_H, vertical = FanVisuals.LABEL_PADDING_V),
@@ -102,7 +107,7 @@ fun QuickAppsBar(
             ) {
                 Text(
                     text = app.appName.ifEmpty { app.packageName },
-                    color = colors.onSurface,
+                    color = if (altArmed) colors.altForegroundColor else colors.onSurface,
                     style = top.yukonga.miuix.kmp.theme.MiuixTheme.textStyles.footnote1
                 )
             }
@@ -131,8 +136,9 @@ fun QuickAppsBar(
                     app = app,
                     iconSize = iconSizeDp,
                     isSelected = index == selectedIndex,
+                    altArmed = altArmed,
                     colors = colors,
-                    onClick = { onQuickAppSelected(app) }
+                    onClick = { onQuickAppSelected(app, altArmed && index == selectedIndex) }
                 )
             }
         }
@@ -145,12 +151,17 @@ internal fun QuickAppIcon(
     app: FanAppInfo,
     iconSize: Float,
     isSelected: Boolean,
+    altArmed: Boolean = false,
     colors: FanThemeColors,
     onClick: () -> Unit
 ) {
     val (bitmap, fallbackColor) = rememberAppIcon(context, app)
     // 同 FanAppIcon：不靠降低透明度做未选中态（真机反馈可读性差），选中由放大+高亮板+描边表达
-    val targetScale = if (isSelected) FanVisuals.SELECTED_ICON_SCALE else 1f
+    val targetScale = when {
+        isSelected && altArmed -> FanVisuals.SELECTED_ICON_SCALE * FanVisuals.ALT_ICON_EXTRA_SCALE
+        isSelected -> FanVisuals.SELECTED_ICON_SCALE
+        else -> 1f
+    }
     val iconScale by animateFloatAsState(targetValue = targetScale, animationSpec = tween(100))
 
     Box(
@@ -168,7 +179,11 @@ internal fun QuickAppIcon(
                 modifier = Modifier
                     .fillMaxSize()
                     .squircleSurface(
-                        color = colors.selectionPlateColor,
+                        color = if (altArmed) {
+                            colors.altBackgroundColor.copy(alpha = FanVisuals.SELECTION_PLATE_ALPHA * 0.35f)
+                        } else {
+                            colors.selectionPlateColor
+                        },
                         cornerRadius = (iconSize * FanVisuals.ICON_CORNER_RATIO).dp
                     )
             )
@@ -197,8 +212,8 @@ internal fun QuickAppIcon(
                 modifier = Modifier
                     .fillMaxSize()
                     .squircleBorder(
-                        width = FanVisuals.SELECTION_BORDER_WIDTH,
-                        color = colors.primary,
+                        width = if (altArmed) FanVisuals.ALT_BORDER_WIDTH else FanVisuals.SELECTION_BORDER_WIDTH,
+                        color = if (altArmed) colors.altForegroundColor else colors.primary,
                         cornerRadius = (iconSize * FanVisuals.ICON_CORNER_RATIO).dp
                     )
             )

@@ -42,7 +42,9 @@ class BroadcastLaunchStrategy(
     private val relayToken: () -> String? = { null }
 ) : FanLaunchStrategy {
 
-    override fun launchFreeform(context: Context, pkg: String, source: String?, userId: Int) {
+    override fun launchFreeform(
+        context: Context, pkg: String, source: String?, userId: Int, useFreeform: Boolean
+    ) {
         if (!AppKey.isSupported(userId)) {
             HLog.w(TAG, "relay rejected invalid userId: user=$userId pkg=$pkg")
             return
@@ -53,24 +55,28 @@ class BroadcastLaunchStrategy(
             if (userId != AppKey.MAIN_USER_ID) {
                 putExtra(PrefKeys.FAN_EXTRA_USER_ID, userId)
             }
+            putExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, useFreeform)
             source?.let { putExtra(PrefKeys.FAN_EXTRA_SOURCE, it) }
         }
     }
 
-    override fun launchAllApps(context: Context, source: String?) {
+    override fun launchAllApps(context: Context, source: String?, useFreeform: Boolean) {
         sendToRelay(context, "allApps") {
             putExtra(PrefKeys.FAN_EXTRA_ALL_APPS, true)
+            putExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, useFreeform)
             source?.let { putExtra(PrefKeys.FAN_EXTRA_SOURCE, it) }
         }
     }
 
-    override fun launchShortcut(context: Context, shortcut: ShortcutAction) {
+    override fun launchShortcut(context: Context, shortcut: ShortcutAction, useFreeform: Boolean) {
         val appCtx = context.applicationContext
         val token = relayToken()
 
         // ① SHORTCUT_ID（2026-11-12）：OS2/3 的 launcher 自己有 Java startShortcut 桥——
         // 本地代发最快，且不受模块 App 被 SmartPower 冻结影响。失败仍往下走代发链。
-        if (shortcut.kind == ShortcutKind.SHORTCUT_ID &&
+        // 全屏（useFreeform=false）保持本地桥；小窗形态跳本地桥走 ② 到 :ui——由 :ui 取
+        // options bundle 后再经本广播桥透传（launcher 进程取不到 ROM 小窗资格）。
+        if (shortcut.kind == ShortcutKind.SHORTCUT_ID && !useFreeform &&
             !runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
         ) {
             Thread {
@@ -89,7 +95,7 @@ class BroadcastLaunchStrategy(
                     return@Thread
                 }
                 HLog.w(TAG, "launcher local startShortcut failed, fallback relay: $local")
-                relayShortcutToModuleApp(appCtx, shortcut, token)
+                relayShortcutToModuleApp(appCtx, shortcut, token, useFreeform)
             }.start()
             return
         }
@@ -111,10 +117,11 @@ class BroadcastLaunchStrategy(
             "shortcut id=${shortcut.id} kind=${shortcut.kind}",
             onDead = {
                 HLog.w(TAG, "relay dead for shortcut, fallback to module app: id=${shortcut.id}")
-                Thread { relayShortcutToModuleApp(appCtx, shortcut, token) }.start()
+                Thread { relayShortcutToModuleApp(appCtx, shortcut, token, useFreeform) }.start()
             }
         ) {
             putExtra(PrefKeys.FAN_EXTRA_SHORTCUT, shortcut.toJson().toString())
+            putExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, useFreeform)
         }
     }
 
@@ -125,13 +132,15 @@ class BroadcastLaunchStrategy(
     private fun relayShortcutToModuleApp(
         appCtx: Context,
         shortcut: ShortcutAction,
-        token: String?
+        token: String?,
+        useFreeform: Boolean = false
     ) {
         val outcome = ShortcutRelayBridge.launchBlocking(appCtx, shortcut, token)
         if (outcome == null) {
             HLog.w(TAG, "shortcut bind unavailable, fallback broadcast: id=${shortcut.id}")
             sendToRelay(appCtx, "shortcut id=${shortcut.id}") {
                 putExtra(PrefKeys.FAN_EXTRA_SHORTCUT, shortcut.toJson().toString())
+                putExtra(PrefKeys.FAN_EXTRA_FREEFORM_MODE, useFreeform)
             }
             return
         }

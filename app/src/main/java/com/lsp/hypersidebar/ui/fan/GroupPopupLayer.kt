@@ -58,6 +58,8 @@ internal fun GroupPopupLayer(
     ui: GroupPopupUi?,
     colors: FanThemeColors,
     density: Float,
+    /** 悬停翻转是否成立（子项选中时标题/描边变色，与快捷栏同口径）。 */
+    altArmed: Boolean = false,
     /** 板材质输入（与 FanBoard 同源；参数一律走 boardVeilAlpha/boardBlurColors/boardNoiseCoefficient） */
     source: FanBackdropSource,
     fogIntensity: Float,
@@ -188,6 +190,7 @@ internal fun GroupPopupLayer(
                                 app = app,
                                 iconSize = iconSizeDp,
                                 isSelected = index == display.selectedIndex,
+                                altArmed = altArmed,
                                 colors = colors,
                                 onClick = { /* 触摸由宿主 handlePopupTouch 统一处理 */ }
                             )
@@ -224,12 +227,16 @@ internal fun GroupPopupLayer(
                     .alpha(if (labelSize == IntSize.Zero) 0f else 1f)
                     .onSizeChanged { labelSize = it }
                     .squircleSurface(
-                        color = colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
+                        color = if (altArmed) colors.altBackgroundColor.copy(alpha = FanVisuals.LABEL_FILL_ALPHA) else colors.surfaceContainerHigh.copy(alpha = FanVisuals.LABEL_FILL_ALPHA),
                         cornerRadius = FanVisuals.LABEL_CORNER
                     )
                     .squircleBorder(
                         width = FanVisuals.LABEL_BORDER_WIDTH,
-                        color = colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA),
+                        color = if (altArmed) {
+                            colors.altForegroundColor.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA + 0.35f)
+                        } else {
+                            colors.outline.copy(alpha = FanVisuals.LABEL_BORDER_ALPHA)
+                        },
                         cornerRadius = FanVisuals.LABEL_CORNER
                     )
                     .padding(
@@ -239,7 +246,7 @@ internal fun GroupPopupLayer(
             ) {
                 Text(
                     text = app.appName.ifEmpty { app.packageName },
-                    color = colors.onSurface,
+                    color = if (altArmed) colors.altForegroundColor else colors.onSurface,
                     style = MiuixTheme.textStyles.footnote1
                 )
             }

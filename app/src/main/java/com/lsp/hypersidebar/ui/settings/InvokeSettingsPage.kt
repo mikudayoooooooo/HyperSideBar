@@ -31,7 +31,7 @@ import androidx.compose.runtime.setValue
  * **操作设置**二级页（2026-10-17 由"呼出设置"改名并并入小窗段；0913 用户拍板建页，首页交互区入口进入）。
  *
  * 本页 = 一切的"操作"开关：呼出类（呼出停顿 / 呼出后常驻）+ 小窗类
- * （点击空白处缩小/关闭 + 动作档）。2026-10-17 用户要求把小窗设置并进来，避免二级页碎片化。
+ * （点击空白处缩小/关闭 + 动作档 + 悬停切换打开方式）。2026-10-17 用户要求把小窗设置并进来，避免二级页碎片化。
  * 2026-10-31 删掉"滑动距离"滑条：固定为 GestureThresholds.SWIPE_CONFIRM_DP（15dp，= 旧默认值），
  * 底角通道由角锥的 CORNER_INWARD_MIN_DP 隐含——两条通道本来就不该共用一个滑条。
  *
@@ -156,6 +156,68 @@ internal fun InvokeSettingsPage(prefs: SharedPreferences, modifier: Modifier = M
                                 val value = modeValues[index]
                                 mode = value
                                 repo.save(PrefKeys.FREEFORM_BLANK_TAP_MODE, value)
+                            }
+                        )
+                    }
+                    // 悬停切换打开方式（2026-12-23 拍板；取代 12-20 的快捷方式小窗单开关）：
+                    // 总开关开时，选中项停留够久松开改用另一种方式打开（框与标题变色为提示）；
+                    // 两个子开关定各自类别的基础模式（应用默认小窗、快捷方式默认全屏，与历史一致）。
+                    var hoverMode by remember(effectivePrefs, repo.revision) {
+                        mutableStateOf(repo.hoverModeSwitchEnabled())
+                    }
+                    SwitchPreference(
+                        title = stringResource(R.string.hover_mode_switch_title),
+                        summary = stringResource(R.string.hover_mode_switch_summary),
+                        checked = hoverMode,
+                        onCheckedChange = {
+                            hoverMode = it
+                            repo.save(PrefKeys.HOVER_MODE_SWITCH_ENABLED, it)
+                        }
+                    )
+                    if (hoverMode) {
+                        var appFreeform by remember(effectivePrefs, repo.revision) {
+                            mutableStateOf(repo.appDefaultFreeform())
+                        }
+                        SwitchPreference(
+                            title = stringResource(R.string.app_default_freeform_title),
+                            modifier = Modifier.padding(start = 12.dp),
+                            checked = appFreeform,
+                            onCheckedChange = {
+                                appFreeform = it
+                                repo.save(PrefKeys.APP_DEFAULT_FREEFORM, it)
+                            }
+                        )
+                        var shortcutFreeform by remember(effectivePrefs, repo.revision) {
+                            mutableStateOf(repo.shortcutDefaultFreeform())
+                        }
+                        SwitchPreference(
+                            title = stringResource(R.string.shortcut_default_freeform_title),
+                            modifier = Modifier.padding(start = 12.dp),
+                            checked = shortcutFreeform,
+                            onCheckedChange = {
+                                shortcutFreeform = it
+                                repo.save(PrefKeys.SHORTCUT_DEFAULT_FREEFORM, it)
+                            }
+                        )
+                        // 切换所需悬停（独立于呼出停顿）：量程/步进取 LayoutDefaults 契约，禁止内联
+                        val hoverMin = LayoutDefaults.HOVER_MODE_SWITCH_MIN_MS.toFloat()
+                        val hoverMax = LayoutDefaults.HOVER_MODE_SWITCH_MAX_MS.toFloat()
+                        val hoverStep = LayoutDefaults.HOVER_MODE_SWITCH_STEP_MS.toFloat()
+                        var hoverMs by remember(effectivePrefs, repo.revision) {
+                            mutableStateOf(repo.hoverModeSwitchMs())
+                        }
+                        SliderPreference(
+                            title = stringResource(R.string.hover_mode_switch_ms_title),
+                            modifier = Modifier.padding(start = 12.dp),
+                            valueText = "$hoverMs ms",
+                            value = hoverMs.toFloat(),
+                            valueRange = hoverMin..hoverMax,
+                            steps = sliderSteps(hoverMin, hoverMax, hoverStep),
+                            onValueChange = {
+                                hoverMs = quantizeToStep(it, hoverMin, hoverMax, hoverStep).roundToInt()
+                            },
+                            onValueChangeFinished = {
+                                repo.save(PrefKeys.HOVER_MODE_SWITCH_MS, hoverMs)
                             }
                         )
                     }

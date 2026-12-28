@@ -139,6 +139,23 @@ class SettingsRepository(val prefs: SharedPreferences) {
     fun freeformBlankTapEnabled(): Boolean =
         prefs.getBoolean(PrefKeys.FREEFORM_BLANK_TAP_ENABLED, LayoutDefaults.FREEFORM_BLANK_TAP_ENABLED)
 
+    /** 悬停切换打开方式总开关（默认关）。 */
+    fun hoverModeSwitchEnabled(): Boolean =
+        prefs.getBoolean(PrefKeys.HOVER_MODE_SWITCH_ENABLED, LayoutDefaults.HOVER_MODE_SWITCH_ENABLED)
+
+    /** 应用基础打开方式（默认小窗）。 */
+    fun appDefaultFreeform(): Boolean =
+        prefs.getBoolean(PrefKeys.APP_DEFAULT_FREEFORM, LayoutDefaults.APP_DEFAULT_FREEFORM)
+
+    /** 快捷方式基础打开方式（默认全屏）。 */
+    fun shortcutDefaultFreeform(): Boolean =
+        prefs.getBoolean(PrefKeys.SHORTCUT_DEFAULT_FREEFORM, LayoutDefaults.SHORTCUT_DEFAULT_FREEFORM)
+
+    /** 悬停翻转时间（ms）：越界钳回契约量程（防旧键/手改 prefs 留下量程外值）。 */
+    fun hoverModeSwitchMs(): Int =
+        prefs.getInt(PrefKeys.HOVER_MODE_SWITCH_MS, LayoutDefaults.HOVER_MODE_SWITCH_MS)
+            .coerceIn(LayoutDefaults.HOVER_MODE_SWITCH_MIN_MS, LayoutDefaults.HOVER_MODE_SWITCH_MAX_MS)
+
     fun freeformBlankTapMode(): String =
         prefs.getString(PrefKeys.FREEFORM_BLANK_TAP_MODE, LayoutDefaults.FREEFORM_BLANK_TAP_MODE_DEFAULT)
             ?.takeIf { it in LayoutDefaults.FREEFORM_BLANK_TAP_MODE_VALUES }
@@ -233,6 +250,10 @@ class SettingsRepository(val prefs: SharedPreferences) {
             putBoolean(PrefKeys.CORNER_SPY_FALLBACK, LayoutDefaults.CORNER_SPY_FALLBACK)
             putBoolean(PrefKeys.FAN_PERSISTENT_ON_RELEASE, LayoutDefaults.FAN_PERSISTENT_ON_RELEASE)
             putBoolean(PrefKeys.FREEFORM_BLANK_TAP_ENABLED, LayoutDefaults.FREEFORM_BLANK_TAP_ENABLED)
+            putBoolean(PrefKeys.HOVER_MODE_SWITCH_ENABLED, LayoutDefaults.HOVER_MODE_SWITCH_ENABLED)
+            putBoolean(PrefKeys.APP_DEFAULT_FREEFORM, LayoutDefaults.APP_DEFAULT_FREEFORM)
+            putBoolean(PrefKeys.SHORTCUT_DEFAULT_FREEFORM, LayoutDefaults.SHORTCUT_DEFAULT_FREEFORM)
+            putInt(PrefKeys.HOVER_MODE_SWITCH_MS, LayoutDefaults.HOVER_MODE_SWITCH_MS)
             putString(PrefKeys.FREEFORM_BLANK_TAP_MODE, LayoutDefaults.FREEFORM_BLANK_TAP_MODE_DEFAULT)
             putFloat(PrefKeys.FAN_FOG_INTENSITY, LayoutDefaults.FAN_FOG_INTENSITY)
             putBoolean(PrefKeys.FAN_DIM_ENABLED, LayoutDefaults.FAN_DIM_ENABLED)

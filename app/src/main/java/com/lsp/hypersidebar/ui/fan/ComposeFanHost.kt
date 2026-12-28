@@ -207,8 +207,9 @@ class ComposeFanHost(
     private var originValid = false
     private val viewOrigin = IntArray(2)
 
-    var onAppSelected: ((FanAppInfo) -> Unit)? = null
-    var onQuickAppSelected: ((FanAppInfo) -> Unit)? = null
+    /** 选中回调第二参 = 本项是否已被悬停翻转（停留在同项达阈值，见 [altModeArmedState]）。 */
+    var onAppSelected: ((FanAppInfo, Boolean) -> Unit)? = null
+    var onQuickAppSelected: ((FanAppInfo, Boolean) -> Unit)? = null
     var onDismiss: (() -> Unit)? = null
 
     /** 常驻点选态（fanPersistentOnRelease，13.1 同批新增）：由 [FanMenuController] 在
@@ -229,6 +230,62 @@ class ComposeFanHost(
     /** 悬停展开组：当前悬停的组图标索引与起点（-1=不在组上；换项即重置）。 */
     private var hoverGroupIndex = -1
     private var hoverGroupSince = 0L
+
+    // ===== 悬停切换打开方式（2026-12-23，issue #19）=====
+    // 选中支持翻转的项（hoverFlipEligible）起计时，停留达阈值（HOVER_MODE_SWITCH_MS）
+    // 仍停在同项 ⇒ altModeArmedState 置位（组合层据此把选中框/标题变色）；换项/取消/
+    // 松手即清。手指静止不产生 MOVE ⇒ 必须用 Handler 定时器，不能学组悬停那样等事件到达。
+    // 归属：altHoverRunnable 由本对象排到 mainHandler；resetInteractionState（show/warmup/
+    // detach 调用）与 releaseForReload（整表清除）负责撤销，池化跨呼出靠 reset 清零。
+    private val altModeArmedState: MutableState<Boolean> = mutableStateOf(false)
+    private var altHoverKey: String? = null
+    private val altHoverRunnable = Runnable {
+        val key = altHoverKey ?: return@Runnable
+        altModeArmedState.value = true
+        HLog.i(TAG, "hover flip armed: $key (release now opens in alternate mode)")
+    }
+
+    /** 强制清掉悬停翻转计时与置位（换手势/收窗/进弹层等终点调用）。 */
+    private fun cancelAltHover() {
+        mainHandler.removeCallbacks(altHoverRunnable)
+        altHoverKey = null
+        if (altModeArmedState.value) altModeArmedState.value = false
+    }
+
+    /**
+     * 选中身份变化时更新悬停计时：同 key 续计（项内微移不重置），key 变化重计时，
+     * key=null（无选中/项不支持翻转）直接清。总开关关时只记 key 不排定时器。
+     */
+    private fun updateAltHover(key: String?) {
+        if (altHoverKey == key) return
+        mainHandler.removeCallbacks(altHoverRunnable)
+        altHoverKey = key
+        altModeArmedState.value = false
+        if (key == null) return
+        if (!readBoolean(
+                PrefKeys.HOVER_MODE_SWITCH_ENABLED, LayoutDefaults.HOVER_MODE_SWITCH_ENABLED
+            )
+        ) return
+        val flipMs = readInt(PrefKeys.HOVER_MODE_SWITCH_MS, LayoutDefaults.HOVER_MODE_SWITCH_MS)
+            .coerceIn(LayoutDefaults.HOVER_MODE_SWITCH_MIN_MS, LayoutDefaults.HOVER_MODE_SWITCH_MAX_MS)
+        mainHandler.postDelayed(altHoverRunnable, flipMs.toLong())
+    }
+
+    private fun altHoverKeyFor(fanSel: Int, quickSel: Int, geometry: FanGeometry): String? {
+        val fanApp = geometry.items.getOrNull(fanSel)?.app
+        if (fanApp != null) {
+            return if (fanApp.hoverFlipEligible) "fan:$fanSel:${fanApp.key.wire}" else null
+        }
+        val quickApp = geometry.quickApps.getOrNull(quickSel)?.takeIf { it.group == null }
+        if (quickApp != null) {
+            return if (quickApp.hoverFlipEligible) "quick:$quickSel:${quickApp.packageName}" else null
+        }
+        return null
+    }
+
+    /** 提交点判据：本次提交项与计时项同一且定时器已置位，才算翻转成立。 */
+    private fun flippedFor(key: String?): Boolean =
+        key != null && altHoverKey == key && altModeArmedState.value
     /** 点组图标收起弹层后，同一条手势的 UP 必须被吞掉——否则主路径会把它当"点了组图标"再展开。 */
     private var swallowUpAfterPopupClose = false
 
@@ -387,6 +444,7 @@ class ComposeFanHost(
         popupGroupIndex = -1
         hoverGroupIndex = -1
         hoverGroupSince = 0L
+        cancelAltHover()
     }
 
     private fun computeAndPublishGeometry() {
@@ -470,9 +528,12 @@ class ComposeFanHost(
                             wallpaperOffset = wallpaperOffset,
                             wallpaperDisplay = wallpaperDisplay,
                             exitTick = exitTickState.value,
+                            altModeArmed = altModeArmedState.value,
                             onExitFinished = { finishExitFromCompose() },
-                            onAppSelected = { app -> onAppSelected?.invoke(app) },
-                            onQuickAppSelected = { app -> onQuickAppSelected?.invoke(app) },
+                            onAppSelected = { app, flipped -> onAppSelected?.invoke(app, flipped) },
+                            onQuickAppSelected = { app, flipped ->
+                                onQuickAppSelected?.invoke(app, flipped)
+                            },
                             // compose 内部请求收起 → 走同一 dismiss 语义（收拢+摘窗+通知 controller）
                             onDismiss = { dismiss() }
                         )
@@ -582,6 +643,7 @@ class ComposeFanHost(
                             StatsRecorder.onFanPreselected()
                         }
                         publishTouch(x, y, 0, fanSel, quickSel)
+                        updateAltHover(altHoverKeyFor(fanSel, quickSel, geometry))
                         Log.d(TAG, "touch DOWN fan=$fanSel quick=$quickSel dist=${dist.toInt()}")
                         return true
                     }
@@ -599,6 +661,7 @@ class ComposeFanHost(
                             lastSelectedFanIndex = -1
                             lastSelectedQuickIndex = -1
                             publishTouch(x, y, 0, -1, -1)
+                            updateAltHover(null)
                             Log.d(TAG, "touch CLEAR by cancel zone (inner=${innerCancelPx.toInt()}, outer=${outerCancelPx.toInt()})")
                             return true
                         }
@@ -613,6 +676,7 @@ class ComposeFanHost(
                         }
 
                         publishTouch(x, y, 0, fanSel, quickSel)
+                        updateAltHover(altHoverKeyFor(fanSel, quickSel, geometry))
 
                         // 悬停展开组（2026-10-31 用户口径：手指停在组图标上就展开，不必松手）：
                         // 停够 GROUP_HOVER_OPEN_MS 即开层，后续事件由 handlePopupTouch 接管。
@@ -674,11 +738,14 @@ class ComposeFanHost(
 
                         val anySelected = fanSel in geometry.items.indices
                         val anyQuick = quickSel in geometry.quickApps.indices
+                        // 翻转判据在清计时**之前**定格：提交项与悬停计时项一致且已置位才成立
+                        val flipped = flippedFor(altHoverKeyFor(fanSel, quickSel, geometry))
+                        cancelAltHover()
                         when {
                             anySelected -> {
                                 publishTouch(x, y, 2, fanSel, quickSel)
                                 HLog.i(TAG, "selected fan: ${geometry.items[fanSel].app.packageName}")
-                                onAppSelected?.invoke(geometry.items[fanSel].app)
+                                onAppSelected?.invoke(geometry.items[fanSel].app, flipped)
                             }
                             anyQuick -> {
                                 publishTouch(x, y, 2, fanSel, quickSel)
@@ -688,7 +755,7 @@ class ComposeFanHost(
                                     openGroupPopup(item, quickSel, geometry)
                                 } else {
                                     HLog.i(TAG, "selected quick: ${item.packageName}")
-                                    onQuickAppSelected?.invoke(item)
+                                    onQuickAppSelected?.invoke(item, flipped)
                                 }
                             }
                             else -> {
@@ -703,6 +770,7 @@ class ComposeFanHost(
                         lastSelectedQuickIndex = -1
                         hoverGroupIndex = -1
                         hoverGroupSince = 0L
+                        cancelAltHover()
                     }
                 }
                 return super.dispatchTouchEvent(event)
@@ -978,6 +1046,8 @@ class ComposeFanHost(
     private fun openGroupPopup(groupApp: FanAppInfo, groupIndex: Int, geometry: FanGeometry) {
         val children = groupApp.group
         if (children.isNullOrEmpty()) return
+        // 进弹层后主轨悬停作废（子项悬停由 handlePopupTouch 另起计时）
+        cancelAltHover()
         val density = context.resources.displayMetrics.density
         val p = GroupPopupLayout.compute(
             geometry, groupIndex, children.size, density,
@@ -999,6 +1069,7 @@ class ComposeFanHost(
         popupGroupIndex = -1
         hoverGroupIndex = -1
         hoverGroupSince = 0L
+        cancelAltHover()
         // 高亮/提交目标一起作废：关层后同一条手势的 UP 会走正常提交路径，
         // 残留的 lastSelectedQuickIndex 会把"再点组图标收起"变成"又展开"（来回抖）
         lastSelectedFanIndex = -1
@@ -1030,6 +1101,12 @@ class ComposeFanHost(
                     return true
                 }
                 if (hit >= 0 && hit != ui.selectedIndex) popupState.value = ui.copy(selectedIndex = hit)
+                if (hit >= 0) {
+                    val child = ui.children[hit]
+                    updateAltHover(
+                        if (child.hoverFlipEligible) "popup:$hit:${child.packageName}" else null
+                    )
+                }
                 Log.d(TAG, "popup DOWN hit=$hit local=(${x.toInt()},${y.toInt()})")
                 if (hit < 0) {
                     // 落在别的快捷项上（弹层跨栏后会盖住栏右侧）⇒ 关层交回主路径，别把它吞掉
@@ -1041,6 +1118,10 @@ class ComposeFanHost(
             MotionEvent.ACTION_MOVE -> {
                 if (hit >= 0) {
                     if (hit != ui.selectedIndex) popupState.value = ui.copy(selectedIndex = hit)
+                    val child = ui.children[hit]
+                    updateAltHover(
+                        if (child.hoverFlipEligible) "popup:$hit:${child.packageName}" else null
+                    )
                     return true
                 }
                 // 手指仍在**组图标**上、或还在背板范围内 ⇒ 保持展开（悬停展开后手指本来就
@@ -1055,6 +1136,7 @@ class ComposeFanHost(
                 }
                 if (onSourceGroup || GroupPopupLayout.inside(p, x, y)) {
                     if (ui.selectedIndex != -1) popupState.value = ui.copy(selectedIndex = -1)
+                    updateAltHover(null)
                     return true
                 }
                 // 真的滑走了 ⇒ 收层并**交回手势**：同一条拖动可以继续滑到别的组（再次悬停
@@ -1066,10 +1148,13 @@ class ComposeFanHost(
                 val child = ui.children.getOrNull(hit)
                 val onSourceGroup = calcQuickAppCandidate(x, y, geometry) == popupGroupIndex
                 val insideBoard = GroupPopupLayout.inside(p, x, y)
+                // 翻转必须在 closeGroupPopup 清计时之前定格（与主轨 UP 同口径）
+                val flipped = child != null &&
+                    flippedFor("popup:$hit:${child.packageName}")
                 closeGroupPopup()
                 if (child != null) {
                     HLog.i(TAG, "popup child launch: ${child.packageName}")
-                    onQuickAppSelected?.invoke(child)
+                    onQuickAppSelected?.invoke(child, flipped)
                     return true
                 }
                 // 松手在组图标/背板内 ⇒ 只收层；松手在别处 ⇒ 交回主路径（可能是点了别的组）
@@ -1187,7 +1272,8 @@ class ComposeFanHost(
             return
         }
         HLog.i(TAG, "quickSelected: ${item.packageName}")
-        onQuickAppSelected?.invoke(item)
+        // 兜底点按从未高亮过（无悬停计时）⇒ 翻转不成立
+        onQuickAppSelected?.invoke(item, false)
     }
 
     @Composable

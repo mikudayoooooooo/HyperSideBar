@@ -127,6 +127,24 @@ object ConfigBackup {
             LayoutDefaults.FREEFORM_BLANK_TAP_ENABLED
         ),
         Spec(
+            PrefKeys.HOVER_MODE_SWITCH_ENABLED, Type.BOOL,
+            LayoutDefaults.HOVER_MODE_SWITCH_ENABLED
+        ),
+        Spec(
+            PrefKeys.APP_DEFAULT_FREEFORM, Type.BOOL,
+            LayoutDefaults.APP_DEFAULT_FREEFORM
+        ),
+        Spec(
+            PrefKeys.SHORTCUT_DEFAULT_FREEFORM, Type.BOOL,
+            LayoutDefaults.SHORTCUT_DEFAULT_FREEFORM
+        ),
+        Spec(
+            PrefKeys.HOVER_MODE_SWITCH_MS, Type.INT,
+            LayoutDefaults.HOVER_MODE_SWITCH_MS,
+            LayoutDefaults.HOVER_MODE_SWITCH_MIN_MS.toDouble(),
+            LayoutDefaults.HOVER_MODE_SWITCH_MAX_MS.toDouble()
+        ),
+        Spec(
             PrefKeys.FREEFORM_BLANK_TAP_MODE, Type.STRING,
             LayoutDefaults.FREEFORM_BLANK_TAP_MODE_DEFAULT,
             allowed = LayoutDefaults.FREEFORM_BLANK_TAP_MODE_VALUES.toSet()

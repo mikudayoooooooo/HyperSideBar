@@ -12,6 +12,7 @@ import com.lsp.hypersidebar.prefs.PrefKeys
 import com.lsp.hypersidebar.util.AppKey
 import com.lsp.hypersidebar.util.AppMetaCache
 import com.lsp.hypersidebar.util.DataLoader
+import com.lsp.hypersidebar.util.LaunchModePolicy
 import com.lsp.hypersidebar.util.ShortcutKind
 import com.lsp.hypersidebar.util.ShortcutStore
 import com.lsp.hypersidebar.util.HLog
@@ -278,10 +279,11 @@ class FanMenuController(
                 FanAppInfo(
                     packageName = key.packageName,
                     appName = AppMetaCache.label(context, key.packageName),
-                    userId = key.userId
+                    userId = key.userId,
+                    hoverFlipEligible = true
                 )
             } +
-            FanAppInfo(ALL_APPS_PKG, "全部应用")
+            FanAppInfo(ALL_APPS_PKG, "全部应用", hoverFlipEligible = true)
 
         // 快捷栏单一来源：面板占位（第一位，可用时）+ 用户启用的 shortcut_actions（PRD §7.1）
         val runtimeQuick = ShortcutStore.buildRuntimeQuickList(
@@ -304,8 +306,11 @@ class FanMenuController(
                         FanAppInfo(
                             packageName = child.iconPackageName ?: child.packageName ?: "",
                             appName = child.label,
-                            actionHandle = { ctx -> launchStrategy.launchShortcut(ctx, child) },
-                            iconPng = child.iconPng
+                            actionHandle = { ctx, useFreeform ->
+                                launchStrategy.launchShortcut(ctx, child, useFreeform)
+                            },
+                            iconPng = child.iconPng,
+                            hoverFlipEligible = LaunchModePolicy.canAttemptFreeform(child.kind)
                         )
                     }
                 )
@@ -318,14 +323,15 @@ class FanMenuController(
                     // packageName（走 actionHandle 闭包捕获的 sa），改真包名无副作用
                     packageName = sa.packageName ?: "",
                     appName = sa.label,
-                    actionHandle = { ctx ->
+                    actionHandle = { ctx, useFreeform ->
                         if (sa.kind == ShortcutKind.TOOLBOX) {
                             launchStrategy.openNativePanel(ctx)
                         } else {
-                            launchStrategy.launchShortcut(ctx, sa)
+                            launchStrategy.launchShortcut(ctx, sa, useFreeform)
                         }
                     },
-                    iconPng = sa.iconPng
+                    iconPng = sa.iconPng,
+                    hoverFlipEligible = LaunchModePolicy.canAttemptFreeform(sa.kind)
                 )
             }
         }
@@ -368,33 +374,40 @@ class FanMenuController(
             // 窗口自身收到的触摸也要续看门狗：常驻模式下触摸直接投给 overlay 窗口，
             // 不经过 dispatchTouchEvent 转发路径，旧实现 10s 后即使手指一直在点也会自收
             onWindowTouch = { touchHeartbeat() }
-            onAppSelected = { appInfo ->
+            onAppSelected = { appInfo, flipped ->
                 HLog.i(
                     TAG,
                     tl() + "onAppSelected: pkg=${appInfo.packageName} " +
-                        "user=${appInfo.userId} key=${appInfo.key.wire}"
+                        "user=${appInfo.userId} key=${appInfo.key.wire} flipped=$flipped"
                 )
                 val context = activeContext
                 if (context != null) {
                     val isAllApps = appInfo.packageName == ALL_APPS_PKG
+                    // 打开方式解析（总开关/应用子开关/悬停翻转）：仅参与悬停翻转的项才认 flipped
+                    val useFreeform = resolveEffectiveFreeform(
+                        isApp = true, flipped = flipped && appInfo.hoverFlipEligible
+                    )
                     // 数据记录（§11.3）：打开次数/全部应用次数/选择时长
                     StatsRecorder.onOpen(
                         isAllApps,
                         (android.os.SystemClock.elapsedRealtime() - showStartElapsed).toInt()
                     )
                     exitAfterLaunch = true
+                    // 全部应用面板豁免（2026-12-24 拍板）：哨兵恒小窗形态，不吃子开关与翻转
+                    val panelFreeform = if (isAllApps) true else useFreeform
                     // 启动前先摘窗（2026-12-06 用户实测）：目标若在启动瞬间截屏（超级小爱识屏），
                     // 150ms 的收拢动画还没画完就会被拍进去。hideForLaunch 等下一帧再回调启动。
                     val h = host
                     val launch = {
                         if (isAllApps) {
-                            launchStrategy.launchAllApps(context, frozenSource)
+                            launchStrategy.launchAllApps(context, frozenSource, panelFreeform)
                         } else {
                             launchStrategy.launchFreeform(
                                 context,
                                 appInfo.packageName,
                                 frozenSource,
-                                appInfo.userId
+                                appInfo.userId,
+                                useFreeform
                             )
                         }
                         hideAll()
@@ -403,13 +416,16 @@ class FanMenuController(
                 }
             }
 
-            onQuickAppSelected = { appInfo ->
+            onQuickAppSelected = { appInfo, flipped ->
                 HLog.i(TAG, tl() + "onQuickAppSelected: ${appInfo.packageName}")
                 val context = activeContext
                 if (context != null) {
                     // 组不在回调里出现：组图标的展开由宿主弹层自理（ComposeFanHost.openGroupPopup），
                     // 弹层子项也走本回调，且子项恒无 group。
                     val handler = appInfo.actionHandle
+                    val useFreeform = resolveEffectiveFreeform(
+                        isApp = false, flipped = flipped && appInfo.hoverFlipEligible
+                    )
                     when {
                         handler != null -> {
                             StatsRecorder.onShortcut()
@@ -417,7 +433,7 @@ class FanMenuController(
                             // 同上：先摘窗再触发动作（快捷项同样可能是截屏/识屏类目标）
                             val h = host
                             val act = {
-                                handler.invoke(context)
+                                handler.invoke(context, useFreeform)
                                 dismiss()
                             }
                             if (h != null) h.hideForLaunch { act() } else act()
@@ -427,7 +443,8 @@ class FanMenuController(
                             launchStrategy.launchFreeform(
                                 context,
                                 appInfo.packageName,
-                                userId = appInfo.userId
+                                userId = appInfo.userId,
+                                useFreeform = useFreeform
                             )
                         }
                     }
@@ -585,6 +602,34 @@ class FanMenuController(
 
     private fun readPref(key: String, default: Int): Int {
         return try { prefs.getInt(key, default) } catch (_: Exception) { default }
+    }
+
+    private fun readBooleanPref(key: String, default: Boolean): Boolean {
+        return try { prefs.getBoolean(key, default) } catch (_: Exception) { default }
+    }
+
+    /**
+     * 本次打开的有效方式（true=小窗）：总开关关走历史行为（应用小窗、快捷全屏），
+     * 开走对应类别子开关的基础模式，长悬停翻转（flipped）取反。每次选中现读 prefs
+     * （SyncedPrefs 缓存命中），改设置下次呼出即生效。
+     */
+    private fun resolveEffectiveFreeform(isApp: Boolean, flipped: Boolean): Boolean {
+        val master = readBooleanPref(
+            PrefKeys.HOVER_MODE_SWITCH_ENABLED, LayoutDefaults.HOVER_MODE_SWITCH_ENABLED
+        )
+        val sub = if (isApp) {
+            readBooleanPref(PrefKeys.APP_DEFAULT_FREEFORM, LayoutDefaults.APP_DEFAULT_FREEFORM)
+        } else {
+            readBooleanPref(
+                PrefKeys.SHORTCUT_DEFAULT_FREEFORM, LayoutDefaults.SHORTCUT_DEFAULT_FREEFORM
+            )
+        }
+        return LaunchModePolicy.effectiveFreeform(
+            masterEnabled = master,
+            subDefaultFreeform = sub,
+            legacyFreeform = isApp,
+            flipped = flipped
+        )
     }
 
     private fun readStringSetPref(key: String, default: Set<String>): Set<String> {

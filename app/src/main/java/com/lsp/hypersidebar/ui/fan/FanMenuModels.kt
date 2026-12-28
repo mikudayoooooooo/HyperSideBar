@@ -10,7 +10,11 @@ private const val SELECTION_PLATE_ALPHA_DARK = 0.30f
 data class FanAppInfo(
     val packageName: String,
     val appName: String = "",
-    val actionHandle: ((android.content.Context) -> Unit)? = null,
+    /**
+     * 快捷项动作：参数二是本次打开的有效模式（true=小窗，false=全屏），
+     * 由 [FanMenuController] 按总开关/子开关/悬停翻转解析后传入；组条目恒 null。
+     */
+    val actionHandle: ((android.content.Context, Boolean) -> Unit)? = null,
     /**
      * 组条目（C7，计划 §B0）：非 null = 快捷组。组本身无 actionHandle（扇形层展开
      * 而非启动）；children 各自带 actionHandle（按单条路径装配——子项启动/统计零特殊化）。
@@ -20,7 +24,13 @@ data class FanAppInfo(
     /** 随快捷方式保存的图标（base64 PNG，2026-12-16）：优先于按包名取图标 */
     val iconPng: String? = null,
     /** 追加到末尾，兼容既有位置参数构造；0=主实例，999=XSpace 双开。 */
-    val userId: Int = 0
+    val userId: Int = 0,
+    /**
+     * 本项是否参与悬停翻转（总开关开时，在本项上停留达阈值后松开改用另一种
+     * 打开方式）：扇形环应用与哨兵恒 true；快捷项仅活动类（见 LaunchModePolicy）；
+     * 组入口恒 false（悬停是展开不是启动）。
+     */
+    val hoverFlipEligible: Boolean = false
 ) {
     val isAction: Boolean get() = actionHandle != null
     val key: AppKey get() = AppKey(packageName, userId)
@@ -76,6 +86,16 @@ data class FanThemeColors(
         } else {
             primaryContainer.copy(alpha = FanVisuals.SELECTION_PLATE_ALPHA)
         }
+
+    /**
+     * 悬停翻转成立时的底色：莫奈主题主色（[primary]，随壁纸/主题动）。
+     * 标题底、高亮板填充用此色；标题文字与选中框/标题描边改用白色（见 [altForegroundColor]），
+     * 白字落在主色底上可辨，且与常规选中（浅板 + 主色描边 + 深色字）明显不同。
+     */
+    val altBackgroundColor: Color get() = primary
+
+    /** 翻转态前景色：白色（标题文字、选中框描边、标题描边）。 */
+    val altForegroundColor: Color get() = Color.White
 
     companion object {
         fun default(isDark: Boolean = false): FanThemeColors = FanThemeColors(

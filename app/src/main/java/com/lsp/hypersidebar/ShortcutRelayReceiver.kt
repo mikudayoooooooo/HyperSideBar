@@ -75,9 +75,13 @@ class ShortcutRelayReceiver : BroadcastReceiver() {
                 }
                 HLog.i(TAG, "[${trace ?: "-"}] relay launch: id=${shortcut.id} kind=${shortcut.kind}")
                 val noBridge = intent.getBooleanExtra(PrefKeys.RELAY_LAUNCH_EXTRA_NO_BRIDGE, false)
+                val useFreeform = intent.getBooleanExtra(
+                    PrefKeys.RELAY_LAUNCH_EXTRA_FREEFORM, false
+                )
                 val result = ShortcutLauncher.launch(
                     context, shortcut, DefaultLaunchStrategy(),
-                    launcherBridgeAbsent = noBridge
+                    launcherBridgeAbsent = noBridge,
+                    freeformEnabled = useFreeform
                 )
                 HLog.i(TAG, "[${trace ?: "-"}] relay launch result: $result")
 

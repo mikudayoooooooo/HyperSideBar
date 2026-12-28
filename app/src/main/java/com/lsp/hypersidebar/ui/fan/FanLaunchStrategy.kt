@@ -21,20 +21,30 @@ const val ALL_APPS_PKG = "__all_apps__"
  */
 interface FanLaunchStrategy {
     /**
-     * 小窗启动。@param source 呼出扇形时冻结的前台应用（C3/C4 穿线，null=未知/
+     * 应用启动。@param source 呼出扇形时冻结的前台应用（C3/C4 穿线，null=未知/
      * launcher/桌面——该次不记上下文）；launcher 侧经 FAN_EXTRA_SOURCE 广播随行。
      * @param userId 主实例 0 或 XSpace 双开 999；包名始终传真包名。
+     * @param useFreeform 本次打开方式（true=小窗，false=全屏）：由总开关/子开关/悬停翻转
+     * 解析出的有效模式，缺省 true 保持既有调用方（直调点）的小窗口径。
      */
     fun launchFreeform(
         context: Context,
         pkg: String,
         source: String? = null,
-        userId: Int = AppKey.MAIN_USER_ID
+        userId: Int = AppKey.MAIN_USER_ID,
+        useFreeform: Boolean = true
     )
-    /** 面板自身小窗。@param source 三跳透传（fan→面板 intent→面板回传广播→记录点）。 */
-    fun launchAllApps(context: Context, source: String? = null)
+    /**
+     * 面板自身启动（[useFreeform]=true 时小窗，false 时全屏；缺省小窗保持既有口径）。
+     * @param source 三跳透传（fan→面板 intent→面板回传广播→记录点）。
+     */
+    fun launchAllApps(context: Context, source: String? = null, useFreeform: Boolean = true)
     fun openNativePanel(context: Context)
-    fun launchShortcut(context: Context, shortcut: ShortcutAction)
+    /**
+     * 快捷方式启动。@param useFreeform 本次有效打开方式（见 [launchFreeform]）：
+     * 无界面类与 SHORTCUT_ID 第一阶段忽略此参数、行为不变。
+     */
+    fun launchShortcut(context: Context, shortcut: ShortcutAction, useFreeform: Boolean)
 
     /**
      * fan 呼出后的预热钩子（2026-09-07 预热制）：show 成功后调用，主线程、立即返回。

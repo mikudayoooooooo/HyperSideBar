@@ -141,7 +141,8 @@ object ShortcutRelayBridge {
         context: Context,
         shortcut: ShortcutAction,
         token: String?,
-        timeoutMs: Long = 25_000L
+        timeoutMs: Long = 25_000L,
+        useFreeform: Boolean = false
     ): Outcome? {
         // 先 startForegroundService：SmartPower 已把模块 App cgroup 冻结时，单纯 bind
         // 只能把它抬回 background 几秒；前台服务才能稳定拉出冻结态。
@@ -183,6 +184,7 @@ object ShortcutRelayBridge {
                     PrefKeys.RELAY_LAUNCH_EXTRA_NO_BRIDGE,
                     runCatching { NativeGateBridge.isOs4NativeLauncher() }.getOrDefault(false)
                 )
+                putBoolean(PrefKeys.RELAY_LAUNCH_EXTRA_FREEFORM, useFreeform)
             }
             replyTo = Messenger(replyHandler)
         }

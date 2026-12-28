@@ -183,6 +183,7 @@ object ShortcutLauncher {
      * @param action 快捷方式配置
      * @param strategy 启动策略（设置页用 Default，运行时用 System）
      * @param allowRootFallback 是否允许 ROOT 降级（默认 true）
+     * @param freeformEnabled 快捷方式小窗总开关（仅 :ui 活动类路径传 true；默认关=原全屏行为）
      * @return LaunchResult
      */
     fun launch(
@@ -190,9 +191,13 @@ object ShortcutLauncher {
         action: ShortcutAction,
         strategy: LaunchStrategy,
         allowRootFallback: Boolean = true,
-        launcherBridgeAbsent: Boolean = false
+        launcherBridgeAbsent: Boolean = false,
+        freeformEnabled: Boolean = false
     ): LaunchResult {
-        HLog.i(TAG, "launch: id=${action.id} kind=${action.kind} strategy=${strategy.name}")
+        HLog.i(
+            TAG,
+            "launch: id=${action.id} kind=${action.kind} strategy=${strategy.name} freeform=$freeformEnabled"
+        )
 
         // TOOLBOX 类型不走这里，由 TurboLayout 直接处理广播
         if (action.kind == ShortcutKind.TOOLBOX) {
@@ -211,16 +216,23 @@ object ShortcutLauncher {
         }
 
         // SHORTCUT_ID（动态/固定快捷方式，2026-09-08）：目标 intent 对非桌面不可见，
-        // 无法组件/intent 直启——launcher 进程桥 startShortcut 代发
+        // 无法组件/intent 直启——launcher 进程桥 startShortcut 代发。
+        // 小窗形态时本进程若是 :ui（uid1000）先取 bundle 一并透传（模块进程取不到，
+        // 透传 null → 桥按全屏起；root 反查仍按 useFreeform 落 windowingMode 5）。
         if (action.kind == ShortcutKind.SHORTCUT_ID) {
+            val options = if (freeformEnabled) {
+                action.packageName?.let { FreeformLauncher.getFreeformOptionsBundle(context, it) }
+            } else null
             return launchShortcutId(
-                context, action, RelayToken.current(), allowRootFallback, launcherBridgeAbsent
+                context, action, RelayToken.current(), allowRootFallback, launcherBridgeAbsent,
+                useFreeform = freeformEnabled,
+                freeformOptions = options
             )
         }
 
         // COMPONENT 自动探测类型后分发
         if (action.kind == ShortcutKind.COMPONENT) {
-            return launchComponent(context, action, strategy, allowRootFallback)
+            return launchComponent(context, action, strategy, allowRootFallback, freeformEnabled)
         }
 
         // 1. 构造 Intent
@@ -243,7 +255,7 @@ object ShortcutLauncher {
                 !targetPkg.isNullOrEmpty()
             ) {
                 HLog.w(TAG, "launch: validateIntent refused (${validation.detail}), but package exists, trying direct launch")
-                return tryLaunchDirect(context, intent, strategy, action, allowRootFallback)
+                return tryLaunchDirect(context, intent, strategy, action, allowRootFallback, freeformEnabled)
             }
             // 验证失败，尝试 ROOT fallback（ROOT 可绕过 exported 检查）
             if (allowRootFallback && isRootAvailable() &&
@@ -253,6 +265,12 @@ object ShortcutLauncher {
             }
             HLog.w(TAG, "launch: validation failed: ${validation.reason}: ${validation.detail}")
             return validation
+        }
+
+        // 5a. 快捷方式小窗总开关：活动类快捷方式先尝试带 options 启动；失败落回 5b 原全屏策略
+        if (freeformEnabled) {
+            val freeform = tryFreeformLaunch(context, intent, (validation as? LaunchResult.Success)?.componentName)
+            if (freeform != null) return freeform
         }
 
         // 5. 使用策略启动 —— 返回值如实反映（2026-10-31）：旧实现忽略 boolean，
@@ -363,7 +381,8 @@ object ShortcutLauncher {
         context: Context,
         action: ShortcutAction,
         strategy: LaunchStrategy,
-        allowRootFallback: Boolean
+        allowRootFallback: Boolean,
+        freeformEnabled: Boolean
     ): LaunchResult {
         val pkg = action.packageName
         val cls = action.activityName
@@ -381,7 +400,9 @@ object ShortcutLauncher {
             ), allowRootFallback)
             ComponentType.ACTIVITY, ComponentType.UNKNOWN -> {
                 // UNKNOWN 时先尝试 Activity（更常见），失败后 fallback 到 Service
-                val activityResult = launchAsActivity(context, action, strategy, allowRootFallback)
+                val activityResult = launchAsActivity(
+                    context, action, strategy, allowRootFallback, freeformEnabled
+                )
                 if (activityResult is LaunchResult.Failure && type == ComponentType.UNKNOWN) {
                     HLog.i(TAG, "launchComponent: activity path failed, trying service")
                     launchService(context, action.copy(
@@ -400,7 +421,8 @@ object ShortcutLauncher {
         context: Context,
         action: ShortcutAction,
         strategy: LaunchStrategy,
-        allowRootFallback: Boolean
+        allowRootFallback: Boolean,
+        freeformEnabled: Boolean
     ): LaunchResult {
         val activityAction = action.copy(kind = ShortcutKind.ACTIVITY)
         val intent = when (val r = buildActivityIntent(activityAction)) {
@@ -412,12 +434,19 @@ object ShortcutLauncher {
         val validation = validateIntent(context, intent, activityAction)
         if (validation is LaunchResult.Failure) {
             if (validation.reason == FailureReason.ACTIVITY_NOT_FOUND && !action.packageName.isNullOrEmpty()) {
-                return tryLaunchDirect(context, intent, strategy, activityAction, allowRootFallback)
+                return tryLaunchDirect(
+                    context, intent, strategy, activityAction, allowRootFallback, freeformEnabled
+                )
             }
             if (allowRootFallback && isRootAvailable() && validation.reason == FailureReason.NOT_EXPORTED) {
                 return launchViaRoot(activityAction)
             }
             return validation
+        }
+
+        if (freeformEnabled) {
+            val freeform = tryFreeformLaunch(context, intent, (validation as? LaunchResult.Success)?.componentName)
+            if (freeform != null) return freeform
         }
 
         return try {
@@ -432,6 +461,38 @@ object ShortcutLauncher {
             if (allowRootFallback && isRootAvailable()) launchViaRoot(activityAction)
             else LaunchResult.Failure(FailureReason.LAUNCH_EXCEPTION, e.message ?: "Unknown error")
         }
+    }
+
+    /**
+     * 快捷方式小窗（总开关派生的有效模式为小窗时）活动类启动尝试。
+     * 只负责"能小窗就小窗"：目标 Activity 不可缩放 / ROM 不给 options（黑名单、非白名单包）/
+     * startActivityAsUser 抛错，一律返回 null，由调用方落回既有全屏路径；不 toast（总开关下
+     * 不支持小窗的条目很常见，逐条提示会刷屏），只在日志留判词。
+     *
+     * @param resolved validateIntent 解析出的目标组件（INTENT_URI 的 intent.component 多为空）
+     */
+    private fun tryFreeformLaunch(
+        context: Context,
+        intent: Intent,
+        resolved: ComponentName?
+    ): LaunchResult? {
+        val component = resolved
+            ?: intent.component
+            ?: intent.resolveActivity(context.packageManager)
+            ?: context.packageManager.resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.let {
+                ComponentName(it.packageName, it.name)
+            }
+            ?: return null
+        if (!FreeformLauncher.isActivityResizeable(context, component)) {
+            HLog.i(TAG, "freeform skip (target not resizeable): $component")
+            return null
+        }
+        if (!FreeformLauncher.startActivityFreeform(context, intent, component.packageName)) {
+            HLog.i(TAG, "freeform miss: $component -> fullscreen fallback")
+            return null
+        }
+        HLog.i(TAG, "freeform launch ok: $component")
+        return LaunchResult.Success(component)
     }
 
     /**
@@ -646,7 +707,9 @@ object ShortcutLauncher {
         action: ShortcutAction,
         token: String?,
         allowRootFallback: Boolean = true,
-        launcherBridgeAbsent: Boolean = false
+        launcherBridgeAbsent: Boolean = false,
+        useFreeform: Boolean = false,
+        freeformOptions: android.os.Bundle? = null
     ): LaunchResult {
         val pkg = action.packageName
         val sid = action.shortcutId
@@ -665,7 +728,7 @@ object ShortcutLauncher {
                     "${SHORTCUT_ID_REPLY_TIMEOUT_MS}ms wait"
             )
             return if (allowRootFallback && isRootAvailable()) {
-                launchShortcutIdViaRoot(pkg, sid)
+                launchShortcutIdViaRoot(pkg, sid, useFreeform)
             } else {
                 LaunchResult.Failure(
                     FailureReason.LAUNCH_EXCEPTION,
@@ -679,6 +742,10 @@ object ShortcutLauncher {
             .setPackage(PrefKeys.SHORTCUT_ID_LAUNCH_TARGET)
             .putExtra(PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_PKG, pkg)
             .putExtra(PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_ID, sid)
+            .putExtra(PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_FREEFORM, useFreeform)
+        freeformOptions?.let {
+            intent.putExtra(PrefKeys.SHORTCUT_ID_LAUNCH_EXTRA_OPTIONS, it)
+        }
         // 令牌由调用方按进程给定：模块进程=RelayToken.current()，:ui=remotePrefs 只读值
         //（current() 是模块进程内存缓存，:ui 里恒 null——0908 首测 fan 点击即因此被拒）
         RelayToken.attach(intent, token)
@@ -707,7 +774,7 @@ object ShortcutLauncher {
             // OS4：launcher 桥结构性缺席（com.miui.home 无 Java 层）——root 反查兜底。
             // OS3 上桥永远成功，此处永不触发，零回归。
             if (allowRootFallback && isRootAvailable()) {
-                launchShortcutIdViaRoot(pkg, sid)
+                launchShortcutIdViaRoot(pkg, sid, useFreeform)
             } else {
                 LaunchResult.Failure(
                     FailureReason.LAUNCH_EXCEPTION,
@@ -724,11 +791,13 @@ object ShortcutLauncher {
      * 可读形式无法反解类型，实测微信 case 够用，长尾失真留日志比不启动强。
      * `am start-shortcut` 子命令不存在（实测 Unknown command），必须走反查。
      */
-    private fun launchShortcutIdViaRoot(pkg: String, sid: String): LaunchResult {
+    private fun launchShortcutIdViaRoot(
+        pkg: String, sid: String, useFreeform: Boolean = false
+    ): LaunchResult {
         // ① XML 主路径（2026-12-06，issue #20）：shortcuts.xml 保留 extras 真实类型
         //（支付宝 KEY_APP_ID 是 <string>、微信 type 是 <int>），读出来直接构造 Intent，不做猜测。
         val xmlEntry = runCatching { ShortcutXmlSource.find(pkg, sid) }.getOrNull()
-        if (xmlEntry != null) return launchShortcutEntryViaRoot(xmlEntry)
+        if (xmlEntry != null) return launchShortcutEntryViaRoot(xmlEntry, useFreeform)
         HLog.w(TAG, "shortcut root fallback: XML miss for $pkg/$sid ⇒ 回退 dump（类型未知）")
 
         // ② 回退：dump 反查（结果在 stdout；launchViaRoot 只读 stderr 的模式不适用）
@@ -789,6 +858,7 @@ object ShortcutLauncher {
 
         // ③ 拼 am start 旗标命令，逐参 shellQuote（extras 值可能含 shell 元字符）
         val amArgs = mutableListOf("am", "start", "-a", act)
+        if (useFreeform) amArgs += listOf("--windowingMode", "5")
         cmp?.let { amArgs += listOf("-n", it) }
         pkgInIntent?.let { amArgs += listOf("-p", it) }
         // PersistableBundle.toString() 不含类型信息，只能按值形推断（2026-10-05 实锤：
@@ -820,7 +890,9 @@ object ShortcutLauncher {
      * 再复用 [intentToAmArgs] 生成 `am` 参数——该函数本来就按真实类型出 `--es/--ei/--ez/--el`。
      * 这样"支付宝 String 被发成 int"这类类型失真在链路上不可能再出现。
      */
-    private fun launchShortcutEntryViaRoot(e: ShortcutXmlCatalog.Entry): LaunchResult {
+    private fun launchShortcutEntryViaRoot(
+        e: ShortcutXmlCatalog.Entry, useFreeform: Boolean = false
+    ): LaunchResult {
         // `intent-base` 在 XML 里是 `#Intent;…;end`（没有 `intent:` 前缀）。
         // `Intent.parseUri(…, URI_INTENT_SCHEME)` 只认带前缀的完整 URI 形态——
         // 直接喂 `#Intent;` 会静默解析成空 Intent（无 action/component），
@@ -864,7 +936,7 @@ object ShortcutLauncher {
                     x.value.toFloatOrNull()?.let { intent.putExtra(x.name, it) }
             }
         }
-        val amArgs = intentToAmArgs(intent)
+        val amArgs = intentToAmArgs(intent, useFreeform)
         HLog.i(
             TAG,
             "xml launch: pkg=${e.packageName} sid=${e.shortcutId} label=${e.label} " +
@@ -1310,8 +1382,11 @@ object ShortcutLauncher {
      * 把已解析的 Intent 转成 am start 旗标参数（root 路径用）。
      * 基本类型 extras 逐项输出；am CLI 表达不了的类型（Bundle/Serializable 等）跳过。
      */
-    private fun intentToAmArgs(intent: Intent): List<String> {
+    private fun intentToAmArgs(
+        intent: Intent, useFreeform: Boolean = false
+    ): List<String> {
         val args = mutableListOf("am", "start")
+        if (useFreeform) args += listOf("--windowingMode", "5")
         intent.action?.let { args += listOf("-a", it) }
         intent.`package`?.let { args += listOf("-p", it) }
         intent.component?.let { args += listOf("-n", it.flattenToShortString()) }
@@ -1348,8 +1423,13 @@ object ShortcutLauncher {
         intent: Intent,
         strategy: LaunchStrategy,
         action: ShortcutAction,
-        allowRootFallback: Boolean
+        allowRootFallback: Boolean,
+        freeformEnabled: Boolean = false
     ): LaunchResult {
+        if (freeformEnabled) {
+            val freeform = tryFreeformLaunch(context, intent, intent.component)
+            if (freeform != null) return freeform
+        }
         return try {
             if (!strategy.startActivity(context, intent)) {
                 HLog.w(TAG, "tryLaunchDirect: strategy refused (${strategy.name}), component=${intent.component}")

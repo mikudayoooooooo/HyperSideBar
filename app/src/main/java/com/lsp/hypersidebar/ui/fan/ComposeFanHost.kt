@@ -69,6 +69,19 @@ class ComposeFanHost(
     private var lastSelectedFanIndex = -1
     private var lastSelectedQuickIndex = -1
 
+    /**
+     * 非点选态拖选的启动判定（2026-12-28）：DOWN 清零，
+     * MOVE 逐次喂入高亮项，UP 时才决定是否允许启动。点选态（[released]）完全绕过。
+     */
+    private val selectGuard = FanSelectionGuard(LayoutDefaults.SELECT_COMMIT_DWELL_MS.toLong())
+
+    /** 选中项身份：换项/进取消区即重新起算 [selectGuard] 的停留。 */
+    private fun selectionKey(fanSel: Int, quickSel: Int): String? = when {
+        fanSel != -1 -> "fan:$fanSel"
+        quickSel != -1 -> "quick:$quickSel"
+        else -> null
+    }
+
     // ===== 池化复用（1C P2，方案对比后选"池=1 实例重配"）=====
     // composition/lifecycle/视图树跨呼出存活（只摘窗口），把暖呼出从 ~250-300ms
     // 压到 <100ms（重建 composition 的成本消失）。拒绝"常驻隐藏窗口"方案：
@@ -213,8 +226,8 @@ class ComposeFanHost(
     var onDismiss: (() -> Unit)? = null
 
     /** 常驻点选态（fanPersistentOnRelease，13.1 同批新增）：由 [FanMenuController] 在
-     *  "手势结束未提交选中"或"装配中已松手"时置位。released 态下：UP 提交跳过 150ms
-     *  预选门（点按节奏远快于滑选），DOWN 未命中任何图标=点空白 → onOutsideTap 收起。 */
+     *  "手势结束未提交选中"或"装配中已松手"时置位。released 态下：UP 直接点按即开、
+     *  跳过 [selectGuard] 拖选判定，DOWN 未命中任何图标=点空白 → onOutsideTap 收起。 */
     @Volatile private var released = false
     var onOutsideTap: (() -> Unit)? = null
 
@@ -439,6 +452,7 @@ class ComposeFanHost(
         lastSelectedFanIndex = -1
         lastSelectedQuickIndex = -1
         originValid = false
+        selectGuard.reset()
         // 组弹层随呼出清零（重复呼出 20 次无残留）
         popupState.value = null
         popupGroupIndex = -1
@@ -598,6 +612,9 @@ class ComposeFanHost(
                         )
                         return true
                     }
+                    // 呼出前那条手势的残留 MOVE 会提前点亮高亮项并启动 selectGuard 计时
+                    //（B2StreamDispatch 旁路只放行转发流，窗口直收的原始尾巴不带旗标）⇒ 一并吞掉
+                    if (event.action == MotionEvent.ACTION_MOVE) return true
                 }
                 if (event.action == MotionEvent.ACTION_DOWN) {
                     sawDownInSession = true
@@ -625,10 +642,14 @@ class ComposeFanHost(
                         lastSelectedQuickIndex = -1
                         hoverGroupIndex = -1
                         hoverGroupSince = 0L
+                        selectGuard.reset()
                         // 采集层 v2：DOWN 即起点，位移从这一刻开始累加
                         StatsRecorder.onFanMove(x, y)
                         val (fanSel, quickSel) = resolveSelection(
                             x, y, dx, dy, dist, deadZonePx, geometry
+                        )
+                        selectGuard.onSelection(
+                            selectionKey(fanSel, quickSel), SystemClock.uptimeMillis()
                         )
                         // 常驻点选态：未命中任何图标/快捷项=点空白 → 收起并吞掉该次点击
                         //（用户拍板"点外收起+吞点击"，防误触底层）。窗口全屏，常驻期间
@@ -660,6 +681,7 @@ class ComposeFanHost(
                         if (inCancelZone && (prevFan != -1 || prevQuick != -1)) {
                             lastSelectedFanIndex = -1
                             lastSelectedQuickIndex = -1
+                            selectGuard.reset()
                             publishTouch(x, y, 0, -1, -1)
                             updateAltHover(null)
                             Log.d(TAG, "touch CLEAR by cancel zone (inner=${innerCancelPx.toInt()}, outer=${outerCancelPx.toInt()})")
@@ -668,6 +690,9 @@ class ComposeFanHost(
 
                         val (fanSel, quickSel) = resolveSelection(
                             x, y, dx, dy, dist, deadZonePx, geometry
+                        )
+                        selectGuard.onSelection(
+                            selectionKey(fanSel, quickSel), SystemClock.uptimeMillis()
                         )
 
                         if (fanSel != prevFan || quickSel != prevQuick) {
@@ -711,18 +736,31 @@ class ComposeFanHost(
                             },
                             deadZonePx
                         )
-                        // 提交目标 = 松手前**正在高亮**的那一项（2026-10-31）。
-                        // 旧实现 UP 重新 resolve + 两道 dwell 门：高亮先亮、门上不过就算"没选中"，
-                        // 且 UP 重新解析会落到与高亮不同的项（迟滞只作用于 MOVE）⇒
-                        // 真机症状"看着选中了但没判定为选中/启动了别的"。
-                        // 仅当本次手势从未高亮过任何项（快速扫过即松手，或高亮被子项覆盖）才按
-                        // 松手位置补一次判定——保证"点到即启动"。
-                        var fanSel = lastSelectedFanIndex
-                        var quickSel = lastSelectedQuickIndex
-                        if (fanSel !in geometry.items.indices && quickSel !in geometry.quickApps.indices) {
+                        var fanSel = -1
+                        var quickSel = -1
+                        val commitAllowed: Boolean
+                        val nowUp = SystemClock.uptimeMillis()
+                        if (released) {
+                            // 点选态：点按即开，跳过拖选判定与拖选取消区（点空白已在 DOWN 分支收起）
+                            fanSel = lastSelectedFanIndex
+                            quickSel = lastSelectedQuickIndex
+                            if (fanSel !in geometry.items.indices && quickSel !in geometry.quickApps.indices) {
+                                val r = resolveSelection(x, y, dx, dy, dist, deadZonePx, geometry)
+                                fanSel = r.first
+                                quickSel = r.second
+                            }
+                            commitAllowed = true
+                        } else {
+                            // 非点选态（OS4 侧边中带拖选）：松手位置重新 resolve（含分数迟滞，
+                            // 不会跳到相邻项），并与 MOVE 同口径查取消区 + [selectGuard] 停留门，
+                            // 挡住"快速滑过图标即抬手"和"甩到取消区再松手"两类误触。
                             val r = resolveSelection(x, y, dx, dy, dist, deadZonePx, geometry)
                             fanSel = r.first
                             quickSel = r.second
+                            val inCancelZone = dist < innerCancelPx ||
+                                (dist > outerCancelPx && calcQuickAppCandidate(x, y, geometry) == -1)
+                            commitAllowed = !inCancelZone &&
+                                selectGuard.canCommit(selectionKey(fanSel, quickSel), nowUp)
                         }
                         val deg = Math.toDegrees(Math.atan2(dy.toDouble(), dx.toDouble()))
                         val hitItem = geometry.items.getOrNull(fanSel)
@@ -733,11 +771,12 @@ class ComposeFanHost(
                                 (hitItem?.let {
                                     " [${it.app.packageName} ang=${"%.1f".format(it.angle)} rad=${it.radius.toInt()} ctr=(${it.centerX.toInt()},${it.centerY.toInt()})]"
                                 } ?: "") +
-                                " quick=$quickSel released=$released"
+                                " quick=$quickSel released=$released commit=$commitAllowed " +
+                                "guardMs=${selectGuard.elapsedMs(nowUp)}"
                         )
 
-                        val anySelected = fanSel in geometry.items.indices
-                        val anyQuick = quickSel in geometry.quickApps.indices
+                        val anySelected = commitAllowed && fanSel in geometry.items.indices
+                        val anyQuick = commitAllowed && quickSel in geometry.quickApps.indices
                         // 翻转判据在清计时**之前**定格：提交项与悬停计时项一致且已置位才成立
                         val flipped = flippedFor(altHoverKeyFor(fanSel, quickSel, geometry))
                         cancelAltHover()
@@ -760,7 +799,8 @@ class ComposeFanHost(
                             }
                             else -> {
                                 publishTouch(x, y, 2, -1, -1)
-                                handleQuickBarTap(x, y, geometry)
+                                // 点选态快捷栏点按兜底；非点选态统一走拖选判定，不再额外兜底启动
+                                if (released) handleQuickBarTap(x, y, geometry)
                             }
                         }
                     }
@@ -770,6 +810,7 @@ class ComposeFanHost(
                         lastSelectedQuickIndex = -1
                         hoverGroupIndex = -1
                         hoverGroupSince = 0L
+                        selectGuard.reset()
                         cancelAltHover()
                     }
                 }
@@ -1172,7 +1213,7 @@ class ComposeFanHost(
      * - 可选带门控：|dist − item.radius| ≤ max(ringGap×0.55, iconPx×0.7)——
      *   图标周围有限可选带，环间空隙与锚点近区不再误点亮远处图标；单圈退化为纯角度
      * - 分数迟滞：仅当最优项 score < 当前项 − 0.15 才切换；当前项出带立即切换。
-     *   选择稳定后 DWELL 计时自然累积，修"难命中"
+     *   选择稳定后 [selectGuard] 的本项停留自然累积，修"难命中"
      */
     private fun resolveFanSelection(
         dx: Float, dy: Float, dist: Float,

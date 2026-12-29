@@ -41,6 +41,9 @@ class BackgroundAndSwipeContractTest {
         assertTrue(GestureThresholds.SWIPE_CONFIRM_DP > 0f)
         // 滞回：重置线必须低于确认线，否则近阈值反复清零（0913 取证）
         assertTrue(GestureThresholds.SWIPE_RESET_RATIO in 0f..1f)
+        // OS4 竖屏条对齐 ROM 55dp 返回提交阈值（2026-12-29 真机取证）
+        assertEquals(55f, GestureThresholds.OS4_STRIP_CONFIRM_DP, 0f)
+        assertTrue(GestureThresholds.OS4_STRIP_CONFIRM_DP > GestureThresholds.SWIPE_CONFIRM_DP)
     }
 
     @Test

@@ -1107,8 +1107,8 @@ static void hsb_back_event_log(const HsbBackEv *e) {
 #define HSB_STRIP_SPEED_WINDOW_MS 150ull
 #define HSB_STRIP_DWELL_FALLBACK_MS 250.0f
 #define HSB_STRIP_SPEED_FALLBACK 500.0f
-#define HSB_STRIP_CONFIRM_FALLBACK 41.0f    /* 15dp × 2.75（仅属性缺失时兜底） */
-#define HSB_STRIP_RESET_FALLBACK 20.5f
+#define HSB_STRIP_CONFIRM_FALLBACK 151.25f  /* OS4_STRIP_CONFIRM_DP 55dp × 2.75（仅属性缺失时兜底） */
+#define HSB_STRIP_RESET_FALLBACK 75.625f
 #define HSB_STRIP_MAXTAN_FALLBACK 1.7321f   /* tan 60° */
 
 /* 「抬手收箭头」（2026-10-14）：把 launcher 的手势状态字节从 started 打成 0，让它的终态支
@@ -1116,6 +1116,8 @@ static void hsb_back_event_log(const HsbBackEv *e) {
 static int hsb_arrow_state_release(void);
 static int hsb_arrowfix_value(void);
 static void hsb_publish_evoke(const char *payload);   /* 中间态：native → :ui 授权发布 */
+static int  hsb_sys_gate_authorized(const HsbBackEv *e); /* 系统返回手势已启动（state==1） */
+static void hsb_sys_gate_observe(uintptr_t self, const HsbBackEv *e); /* g_orig 后发布 seq=0 */
 static void hsb_heartbeat_start(void);               /* 60s 心跳：补丁完整性巡检（定义体在文件后段） */
 /* 本事件是"我们这条流的终态（UP/CANCEL）且已强制清状态" ⇒ 吞掉之后需要在 stub 里补一次
  * 原函数调用，让 launcher 自己的收尾支真的跑起来。 */
@@ -1458,11 +1460,12 @@ static int hsb_suppress_swallow(const HsbBackEv *e, uint64_t now_ms) {
             g_supp_stream.win_y = e->y;
         }
         if (!g_supp_stream.dwell_done &&
-            now_ms - g_supp_stream.last_move_ms >= (uint64_t) hsb_strip_dwell_ms()) {
+            now_ms - g_supp_stream.last_move_ms >= (uint64_t) hsb_strip_dwell_ms() &&
+            hsb_sys_gate_authorized(e)) {
             g_supp_stream.dwell_done = 1;   /* 一条手势只处理一次 */
             uint32_t seq = __atomic_add_fetch(&g_supp.dwelled, 1u, __ATOMIC_RELAXED);
-            /* 中间态（2026-10-13，用户 m03327）：把「native 已判定停顿」发布出去，
-             * :ui 侧 strict=1 时只认这条授权才呼出。每手势一次 ⇒ 不进热路径 I/O。 */
+            /* 停顿成立且**系统返回手势已启动**（seq=0 握手已发）才发布 seq≥1 并吞流；
+             * 系统没认领的流绝不吞、也不授权呼出（2026-12-29 系统手势门收紧）。 */
             {
                 char payload[64];
                 snprintf(payload, sizeof(payload), "%u:%lld:%.1f:%.1f",
@@ -1491,32 +1494,10 @@ static int hsb_suppress_swallow(const HsbBackEv *e, uint64_t now_ms) {
     if (!hsb_band_in(e->x, e->y)) return 0;
     g_supp.in_band++;
 
-    /*
-     * 「我看到了这条流」握手（seq=0）——**必须与抑制档无关**（2026-10-21 用户口径）。
-     *
-     * 语义（这是 :ui 呼出门的唯一判据）：能走到 `handle_back_gesture` 里、且落在触发带内
-     * ⇒ **系统自己的返回手势链路已经认领了这条流**。:ui 侧据此才允许呼出扇形；
-     * 系统没当返回手势的流（状态栏高度以内起手 / IME / 手势排除区 / 锁屏…）这里根本不经过
-     * ⇒ 不发布 ⇒ 不呼出。这就是「没有触发系统返回手势就不许呼出」的落点。
-     *
-     * 为什么要与抑制档解耦：抑制档（`debug.hsb.native.suppress`）只决定"吞不吞"，
-     * 而呼出判据不该随诊断档变化——否则 `suppress=0`（纯观测）会让呼出静默失效。
-     *
-     * payload 首段用 **seq=0**（判定成立的授权用 seq≥1），走同一条通道、同一个属性；
-     * 每条带内手势只写一次（不是每事件）。
-     *
-     * 时序依据（真机 10:54:52.916 / 10:54:53.830，逐条时间戳见 plan §26.7）：
-     *   spy（:ui 视角）DOWN t=52.916 → :ui 确认 ≈53.147；而 native 的**首个**事件
-     *   `back_event #1 act=0 dt=34728177` 落在 **53.830**（晚 914ms）——桌面手势窗口开始
-     *   收这条流本身就晚（拿到的是积压事件）。实测入场滞后 290~914ms ⇒ :ui 侧任何**固定**
-     *   宽限都追不上 ⇒ 改成事件驱动的握手（:ui 侧 `pollNativeAuth` 按 downTime 匹配，
-     *   见 TurboLayout.SYS_GATE_WAIT_CAP_MS）。
-     */
-    {
-        char payload[64];
-        snprintf(payload, sizeof(payload), "0:%lld:%.1f:%.1f", e->dt, e->x, e->y);
-        hsb_publish_evoke(payload);
-    }
+    /* seq=0 握手已挪到 hsb_stub 调 g_orig **之后**的 hsb_sys_gate_observe：
+     * 原实现在带内 DOWN 当场发，只能证明"桌面手势窗口收到 DOWN"，证明不了系统
+     * 把它当返回手势 ⇒ 15dp 小位移也能呼出。现以 g_orig 后状态字节 == started(1)
+     * 为唯一判据（见 hsb_sys_gate_observe）。 */
 
     int mode = hsb_suppress_value();
     if (mode <= 0) {
@@ -1541,8 +1522,6 @@ static int hsb_suppress_swallow(const HsbBackEv *e, uint64_t now_ms) {
     g_supp_stream.down_y = e->y;
     /* 内滑轴：与 :ui 的 OS4 竖屏条一致 —— 起手在屏幕左半 ⇒ 向内=+x，否则 -x */
     g_supp_stream.in_ux = (e->x < g_band_scr_w * 0.5f) ? 1.0f : -1.0f;
-    /* 「系统已认领这条流」的 seq=0 握手在带内判定后**无条件**发布（见上方），
-     * 这里不再重复发——同一手势只写一次属性。 */
     return 0;
 }
 
@@ -1648,6 +1627,48 @@ static int hsb_arrow_state_release(void) {
 
 
 
+/* ===== 系统手势门（2026-12-29）：只认「系统自己启动了返回手势」 =====
+ * 判据：g_orig 之后 GestureStubViewWindow 的手势状态字节（g_arrow_state_off，
+ * 由 hsb_arrow_layout_detect fail-closed 探测）变为 HSB_WIN_STATE_START(1)
+ * —— 即系统返回箭头已亮、这条流已进入 native back gesture。
+ * 偏移探测失败（g_arrow_state_off==0）⇒ 不发握手 ⇒ :ui 系统手势门 fail-closed 不呼出。
+ * 每条手势只发一次 seq=0，downTime + deviceId 与 :ui 的 pollNativeAuth 对齐。 */
+static struct {
+    int valid;
+    int sent;
+    long long dt;
+    int dev;
+} g_sys_gate = { 0, 0, 0, -1 };
+
+static int hsb_sys_gate_authorized(const HsbBackEv *e) {
+    return g_sys_gate.valid && g_sys_gate.sent && e &&
+           g_sys_gate.dt == e->dt && g_sys_gate.dev == e->dev;
+}
+
+static void hsb_sys_gate_observe(uintptr_t self, const HsbBackEv *e) {
+    if (!g_arrow_state_off || !e) return;
+    if (g_sys_gate.valid) {
+        if (g_sys_gate.dt == e->dt && g_sys_gate.dev == e->dev) {
+            if (g_sys_gate.sent) return;   /* 本手势已握过手 */
+        } else {
+            g_sys_gate.valid = 0;
+            g_sys_gate.sent = 0;
+        }
+    }
+    volatile uint8_t *p = (volatile uint8_t *) (self + g_arrow_state_off);
+    uint8_t st = *p;
+    if (st != (uint8_t) HSB_WIN_STATE_START) return;
+    g_sys_gate.valid = 1;
+    g_sys_gate.sent = 1;
+    g_sys_gate.dt = e->dt;
+    g_sys_gate.dev = e->dev;
+    char payload[64];
+    snprintf(payload, sizeof(payload), "0:%lld:%.1f:%.1f", e->dt, e->x, e->y);
+    hsb_publish_evoke(payload);
+    LOGI("sysgate HANDSHAKE: state=1 off=0x%llx dt=%lld raw=(%.1f,%.1f) ⇒ 系统返回手势已启动",
+         (unsigned long long) g_arrow_state_off, e->dt, e->x, e->y);
+}
+
 static uintptr_t hsb_stub(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3,
                           uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7,
                           double d0, double d1, double d2, double d3,
@@ -1706,9 +1727,10 @@ static uintptr_t hsb_stub(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3
     if (g_hook.has_latch) {
         hsb_latch_down(a0, a1, d0, d1);
     }
-    /* 侧滑线确认层①：handle_back_gesture 读 event 权威坐标（观察档）。
+    /* 系统手势门：g_orig 之后才读 ROM 手势状态字节，state==started 才发 seq=0 握手。
      * 抑制命中时上面已 return，不会走到这里。 */
     if (bev_ok) {
+        hsb_sys_gate_observe(a0, &bev);
         hsb_back_event_log(&bev);
     }
     /* ===== 3.2 角区门控 =====

@@ -65,3 +65,18 @@ fun MotionEvent.toGestureSamples(): List<GestureSample> = expandGestureSamples(
     currentY = y,
     currentEventTime = eventTime,
 )
+
+/**
+ * 屏幕原始坐标版：Android 公共 API 没有 `getHistoricalRawX/Y`，用当前点的
+ * `(rawX - x, rawY - y)` 作为同一事件内的恒定窗口偏移，把历史局部坐标换算到 raw 空间；
+ * 与 `TurboLayout` 条上状态机既有的 raw 口径一致（全局 monitor 事件偏移通常为 0）。
+ */
+fun MotionEvent.toRawGestureSamples(): List<GestureSample> = expandGestureSamples(
+    historySize = historySize,
+    historicalX = { getHistoricalX(it) + (rawX - x) },
+    historicalY = { getHistoricalY(it) + (rawY - y) },
+    historicalEventTime = { getHistoricalEventTime(it) },
+    currentX = rawX,
+    currentY = rawY,
+    currentEventTime = eventTime,
+)

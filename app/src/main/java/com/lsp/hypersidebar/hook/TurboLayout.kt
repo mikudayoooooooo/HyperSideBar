@@ -24,7 +24,6 @@ import java.lang.ref.WeakReference
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.sqrt
 import com.lsp.hypersidebar.util.HLog
 import com.lsp.hypersidebar.util.SysProps
@@ -219,7 +218,9 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
     private var sDownY = 0f
     private var sInwardUx = 0f
     private var sInwardUy = 1f
-    private var sSwipeConfirmed = false
+    /** 纯判定核：DOWN 时按本手势阈值/内滑轴/朝向构造，MOVE 逐历史采样推进。 */
+    private var stripCore: StripGestureCore? = null
+    private val sSwipeConfirmed get() = stripCore?.confirmed == true
     private var sAnchorX = 0f
     private var sAnchorY = 0f
     private var sStallFired = false
@@ -349,7 +350,6 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
                 sDownX = ev.rawX
                 sDownY = ev.rawY
                 sGestureSeq++
-                sSwipeConfirmed = false
                 sStallFired = false
                 sFanSeen = false
                 sNativeStrict = nativeStrict()   /* 中间态档位：只在本手势 DOWN 读一次 */
@@ -365,8 +365,13 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
                 // 0.707 投影衰减+锥倾斜（正是实测"横屏响应不如竖屏"的主因），竖屏
                 // 条几何下不适用
                 val dm = ctx.resources.displayMetrics
-                // 滑动距离换算（唯一定义源 GestureThresholds.SWIPE_CONFIRM_DP；DOWN 一次缓存整条手势）
-                val distanceDp = GestureThresholds.SWIPE_CONFIRM_DP
+                // 滑动距离换算（DOWN 一次缓存整条手势）：OS4 竖屏条对齐系统 55dp 返回阈值，
+                // 其余（OS2/3 与横屏）沿用 GestureThresholds.SWIPE_CONFIRM_DP
+                val distanceDp = if (isOs4Sidebar && !landscape) {
+                    GestureThresholds.OS4_STRIP_CONFIRM_DP
+                } else {
+                    GestureThresholds.SWIPE_CONFIRM_DP
+                }
                 sConfirmPx = distanceDp * dm.density
                 sResetPx = sConfirmPx * GestureThresholds.SWIPE_RESET_RATIO
                 if (isOs4Sidebar && !landscape) {
@@ -377,6 +382,17 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
                     sInwardUx = (if (sDownX < dm.widthPixels / 2f) 1f else -1f) * inv
                     sInwardUy = (if (sDownY < dm.heightPixels / 2f) 1f else -1f) * inv
                 }
+                // OS4 竖屏条用真正的内滑分量确认（防贴边斜擦）；横屏条保留旧的对角线语义
+                stripCore = StripGestureCore(
+                    downX = sDownX,
+                    downY = sDownY,
+                    confirmPx = sConfirmPx,
+                    resetPx = sResetPx,
+                    inwardUx = sInwardUx,
+                    inwardUy = sInwardUy,
+                    strictInward = isOs4Sidebar && !landscape,
+                )
+                sSpeedWinT = 0L
                 vlog(
                     "s#$sGestureSeq DOWN raw=(${ev.rawX.toInt()},${ev.rawY.toInt()}) " +
                         "axis=(${"%.2f".format(sInwardUx)},${"%.2f".format(sInwardUy)})"
@@ -387,73 +403,40 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
                 // 停顿已触发（fan 装配中或已展示前）：消费所有事件
                 if (sStallFired) return
 
-                val dx = ev.rawX - sDownX
-                val dy = ev.rawY - sDownY
-                val inward = dx * sInwardUx + dy * sInwardUy
-                val perp = abs(dx * sInwardUy - dy * sInwardUx)
-
-                // 滑回条：整体重置（PRD 状态机"滑回边缘→待触发"；滞回=确认距离一半，
-                // 与竖屏通道同款——修零滞回下近阈值悬停微漂整条清零）
-                if (sSwipeConfirmed && inward < sResetPx) {
-                    // 提升为常开日志（2026-10-14 10:43 分诊）：滑回条会把在飞的 AUTH 轮询/回退定时器
-                    // 一起撤掉 ⇒ "按住很久却一行回退都没有、抬手只打一条未出扇形"的另一种成因。
-                    // 一次手势最多一条，噪声可忽略（原为 vlog，被"详细日志"开关挡住 ⇒ 导出里看不见）。
-                    com.lsp.hypersidebar.util.HLog.i(
-                        TAG,
-                        "s#$sGestureSeq RESET slide-back (inward=${inward.toInt()}px < ${sResetPx.toInt()})" +
-                            " strict=$sNativeStrict hadPoll=${sAuthPoll != null} hadTimer=${sStallTimer != null}" +
-                            "（本条流的手势判定清空：native 即使随后授权也不再呼出）"
-                    )
-                    resetStripGesture()
-                    return
-                }
-
-                if (!sSwipeConfirmed) {
-                    // PRD §9.5：内滑距离达确认线（可配置，默认 15dp）且与内滑轴夹角 ≤60°（atan2 点积/叉积形式）。
-                    // 距离项用锥内位移幅值而非对角线投影——投影对纯水平/竖直内滑只有
-                    // 0.707 倍（实际要滑 57px 才确认），是实测"横屏响应不如竖屏"的主因
-                    // （竖屏轴=水平方向，40px 即确认，无此衰减）
-                    val angle = Math.toDegrees(
-                        Math.atan2(perp.toDouble(), inward.toDouble())
-                    ).toFloat()
-                    val travel = hypot(dx, dy)
-                    if (travel >= sConfirmPx && inward > 0f &&
-                        angle <= GestureThresholds.MAX_SWIPE_ANGLE_DEG
-                    ) {
-                        sSwipeConfirmed = true
-                        sAnchorX = ev.rawX
-                        sAnchorY = ev.rawY
-                        sSpeedWinT = ev.eventTime
-                        vlog("s#$sGestureSeq swipe confirmed: travel=${travel.toInt()}px (>= ${sConfirmPx.toInt()}) angle=${angle.toInt()}")
+                val core = stripCore ?: return
+                sLastRawX = ev.rawX
+                sLastRawY = ev.rawY
+                // 展开批处理历史采样（toRawGestureSamples 保留原始屏幕坐标），
+                // 逐点推进确认/滑回重置/速度窗，10–20ms 快擦不再被并成首尾两点漏判速度。
+                for (s in ev.toRawGestureSamples()) {
+                    if (sStallFired) break
+                    val outcome = core.onSample(s.x, s.y, s.eventTime)
+                    sAnchorX = core.anchorX
+                    sAnchorY = core.anchorY
+                    sSpeedWinT = core.speedWinT
+                    if (outcome.reset) {
+                        // 滑回条：在飞的 AUTH 轮询/回退定时器一并撤掉（见 resetStripGesture）
+                        com.lsp.hypersidebar.util.HLog.i(
+                            TAG,
+                            "s#$sGestureSeq RESET slide-back (strict=$sNativeStrict " +
+                                "hadPoll=${sAuthPoll != null} hadTimer=${sStallTimer != null})" +
+                                "（本条流的手势判定清空：native 即使随后授权也不再呼出）"
+                        )
+                        resetStripGesture()
+                        return
+                    }
+                    if (outcome.confirmedNow) {
+                        vlog("s#$sGestureSeq swipe confirmed: ${if (isOs4Sidebar && !landscape) "inward" else "travel"}>=" +
+                            "${sConfirmPx.toInt()}px @(${s.x.toInt()},${s.y.toInt()})")
                         // 13.1：确认即挂停顿定时器（取代旧 sAnchorT 基准+事件内评估）。
-                        // 中间态（strict=1）：同一只定时器**同时**充当回退支（多等一个宽限），
-                        // 另起 25ms 轮询抢 native 那一枪 ⇒ "停止移动"只有一套语义（速度窗同源）。
+                        // 中间态（strict=1）：同一只定时器同时充当回退支，另起 25ms 轮询抢 native。
                         armStallTimer(ctx, landscape)
                         if (sNativeStrict) startAuthPoll(ctx, landscape, ev.downTime)
                     }
-                }
-
-                if (sSwipeConfirmed && !sStallFired) {
-                    // fire 快照（对称竖屏通道；当前仅日志/扩展留位）
-                    sLastRawX = ev.rawX
-                    sLastRawY = ev.rawY
-                    // 速度判据（0915 三轮实测定案，与竖屏通道同款）：只有"窗内平均速度仍高于
-                    // 阈值"才重启定时器。位移式判据会被缓慢持续漂移周期性触发，把 dwell 整轮重置
-                    // ——本通道实测「确认→STALL」均值 661ms，且数值是 250ms 的整数倍
-                    // （s#9=1270≈250×5、s#10=768≈250×3）。
-                    val dt = ev.eventTime - sSpeedWinT
-                    if (dt >= GestureThresholds.STALL_SPEED_WINDOW_MS) {
-                        val speed = hypot(ev.rawX - sAnchorX, ev.rawY - sAnchorY) * 1000f / dt
-                        sAnchorX = ev.rawX
-                        sAnchorY = ev.rawY
-                        sSpeedWinT = ev.eventTime
-                        if (speed > GestureThresholds.STALL_MAX_SPEED_PX_S) restartStallTimer(ctx, landscape)
-                    }
+                    if (outcome.restartTimer) restartStallTimer(ctx, landscape)
                     // 中间态（strict=1）：MOVE 上顺手看一眼通道（轮询仍在跑，这里只为省一次 25ms）。
                     // ⚠ 这里**不再**顺手刷新"停止移动"时刻：回退截止点只由 armStallTimer 的
-                    // dwell+宽限 定时器负责（速度窗与 native 同源）。旧实现按"任意 MOVE 都刷新"
-                    // 算截止点（§25.10.4），指尖静止时的微抖/缓慢漂移会不断把它推后
-                    // ⇒ 真机症状 = "按住好几秒扇形才出"（2026-10-14 08:49 日志 s#29~s#31）。
+                    // dwell+宽限 定时器负责（速度窗与 native 同源），避免微抖/缓慢漂移推后截止点。
                     if (sNativeStrict && sAuthPoll != null) {
                         when (pollNativeAuth(ev.downTime)) {
                             AUTH_OK -> authArrive(ctx, landscape, ev.downTime)
@@ -565,7 +548,7 @@ class TurboLayout(private val remotePrefs: SharedPreferences) : BaseHook() {
     }
 
     private fun resetStripGesture() {
-        sSwipeConfirmed = false
+        stripCore = null
         sStallFired = false
         sSpeedWinT = 0L
         sFanSeen = false

@@ -18,6 +18,14 @@ object GestureThresholds {
      */
     const val SWIPE_CONFIRM_DP = 15f
 
+    /**
+     * OS4 竖屏侧边中带确认线（dp）——对齐 ROM `handle_back_gesture` 终态 `is_finish`
+     * 的 55dp 位移阈值（另一条速度 > 2px/ms 与停顿呼出互斥）。
+     * 旧 15dp 远低于系统返回成立距离，真机实测小位移停顿也会弹扇（2026-12-29）。
+     * 仅 OS4 竖屏条使用；OS2/3 与横屏仍用 [SWIPE_CONFIRM_DP]。
+     */
+    const val OS4_STRIP_CONFIRM_DP = 55f
+
     /** 最小触发距离兜底值（px）：density 不可用时使用（正常路径 = [SWIPE_CONFIRM_DP]×density） */
     const val SWIPE_CONFIRM_PX = 40f
 

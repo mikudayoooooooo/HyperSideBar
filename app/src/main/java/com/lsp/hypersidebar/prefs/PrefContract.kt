@@ -505,6 +505,13 @@ object LayoutDefaults {
     const val HOVER_MODE_SWITCH_MAX_MS = 2000
     const val HOVER_MODE_SWITCH_STEP_MS = 50
 
+    /**
+     * 非点选态拖选启动停顿（ms，固定阈值不暴露设置项）：当前高亮项需连续停留够久，
+     * 松手才启动应用/快捷项；点选态（呼出后常驻 / 组弹层）豁免，始终点按即开。
+     * 2026-12-28：修 OS4 侧边中带快速扫过即误开应用。
+     */
+    const val SELECT_COMMIT_DWELL_MS = 80
+
     /** 动作档取值顺序 = 设置页下拉的下标映射（**不得在 UI 里内联**该顺序）。 */
     val FREEFORM_BLANK_TAP_MODE_VALUES = listOf(
         PrefKeys.FREEFORM_BLANK_TAP_MODE_MINI,

@@ -26,6 +26,10 @@ typedef struct {
 } HsbAnchorDescriptor;
 
 static const uint32_t kTemplates_try_delegate_back_to_sidebar[] = {
+    0xd10103ffu, 0xa9037bfdu, 0x9100c3fdu, 0x90000008u, 0xf9442d08u, 0xf244051fu, 0x54000000u, 0x90000008u,  /* 模板：8 个掩码字 */
+    0xd10103ffu, 0xa9037bfdu, 0x9100c3fdu, 0x90000008u, 0xf9452908u, 0xf244051fu, 0x54000000u, 0x90000008u,  /* 模板：8 个掩码字 */
+    0xd10103ffu, 0xa9037bfdu, 0x9100c3fdu, 0x90000008u, 0xf945ed08u, 0xf244051fu, 0x54000000u, 0x90000008u,  /* 模板：8 个掩码字 */
+    0xd10103ffu, 0xa9037bfdu, 0x9100c3fdu, 0x90000008u, 0xf9472d08u, 0xf244051fu, 0x54000000u, 0x90000008u,  /* 模板：8 个掩码字 */
     0xd10183ffu, 0xa9037bfdu, 0xf90023f5u, 0xa9054ff4u, 0x9100c3fdu, 0x90000008u, 0xf940f108u, 0xf244051fu,  /* 模板：8 个掩码字 */
     0xd10183ffu, 0xa9037bfdu, 0xf90023f5u, 0xa9054ff4u, 0x9100c3fdu, 0x90000008u, 0xf941b108u, 0xf244051fu,  /* 模板：8 个掩码字 */
     0xd10183ffu, 0xa9037bfdu, 0xf90023f5u, 0xa9054ff4u, 0x9100c3fdu, 0x90000008u, 0xf942a908u, 0xf244051fu,  /* 模板：8 个掩码字 */
@@ -35,6 +39,7 @@ static const uint32_t kTemplates_try_delegate_back_to_sidebar[] = {
 };
 
 static const uint32_t kTemplates_on_swipe_start[] = {
+    0xd10343ffu, 0xfd0043e8u, 0xa9097bfdu, 0xa90a5ff8u, 0xa90b57f6u, 0xa90c4ff4u, 0x910243fdu, 0x90000015u,  /* 模板：8 个掩码字 */
     0xd10343ffu, 0xfd0043e8u, 0xa9097bfdu, 0xa90a5ff8u, 0xa90b57f6u, 0xa90c4ff4u, 0x910243fdu, 0x90000017u,  /* 模板：8 个掩码字 */
 };
 
@@ -50,6 +55,7 @@ static const uint32_t kTemplates_on_back_invoke[] = {
 
 static const uint32_t kTemplates_on_back_cancelled[] = {
     0xd102c3ffu, 0xa9087bfdu, 0xa90957f6u, 0xa90a4ff4u, 0x910203fdu, 0xf9400414u, 0xaa0003f3u, 0xaa1403e0u,  /* 模板：8 个掩码字 */
+    0xd102c3ffu, 0xa9087bfdu, 0xa90957f6u, 0xa90a4ff4u, 0x910203fdu, 0xf9401414u, 0xaa0003f3u, 0xaa1403e0u,  /* 模板：8 个掩码字 */
 };
 
 static const uint32_t kTemplates_handle_back_gesture[] = {
@@ -67,6 +73,7 @@ static const uint32_t kTemplates_init_gesture_type[] = {
 
 static const uint32_t kTemplates_is_in_bottom_gesture_region[] = {
     0xd100c3ffu, 0xa9017bfdu, 0xf90013f3u, 0x910043fdu, 0x91040013u, 0x085ffe68u, 0x34000008u, 0x52800028u,  /* 模板：8 个掩码字 */
+    0xd100c3ffu, 0xa9017bfdu, 0xf90013f3u, 0x910043fdu, 0x91048013u, 0x085ffe68u, 0x34000008u, 0x52800028u,  /* 模板：8 个掩码字 */
 };
 
 static const uint32_t kTemplates_match_region_check[] = {
@@ -77,6 +84,7 @@ static const uint32_t kTemplates_match_region_check[] = {
 static const uint32_t kTemplates_pilfer_pointers[] = {
     0x34000000u, 0xd10183ffu, 0xa9047bfdu, 0xf9002bf3u, 0x910103fdu, 0x90000008u, 0xaa0003f3u, 0xf947b908u,  /* 模板：8 个掩码字 */
     0xd10143ffu, 0xa9037bfdu, 0xa9044ff4u, 0x9100c3fdu, 0xf9406014u, 0x91004288u, 0x08dffd08u, 0x34000008u,  /* 模板：8 个掩码字 */
+    0xd10143ffu, 0xa9037bfdu, 0xa9044ff4u, 0x9100c3fdu, 0xf9407014u, 0x91004288u, 0x08dffd08u, 0x34000008u,  /* 模板：8 个掩码字 */
 };
 
 static const uint32_t kTemplates_cancel_home_gesture_to_engine[] = {
@@ -90,6 +98,7 @@ static const uint32_t kTemplates_nav_hot_zone[] = {
 
 static const uint32_t kTemplates_rotate_size[] = {
     0xd102c3ffu, 0xa9067bfdu, 0xa90767fau, 0xa9085ff8u, 0xa90957f6u, 0xa90a4ff4u, 0x910183fdu, 0xaa0003f3u,  /* 模板：8 个掩码字 */
+    0xd10303ffu, 0xa9067bfdu, 0xf9003bfbu, 0xa90867fau, 0xa9095ff8u, 0xa90a57f6u, 0xa90b4ff4u, 0x910183fdu,  /* 模板：8 个掩码字 */
 };
 
 static const uint32_t kTemplates_judge_probe[] = {
@@ -103,15 +112,15 @@ static const uint32_t kTemplates_pilfer_probe[] = {
 };
 
 static const uint32_t kSizes_try_delegate_back_to_sidebar[] = {
-    188u, 284u,
+    188u, 216u, 284u,
 };
 
 static const uint32_t kSizes_on_swipe_start[] = {
-    1500u, 1504u,
+    1496u, 1500u, 1504u,
 };
 
 static const uint32_t kSizes_on_swipe_process[] = {
-    3308u, 3380u,
+    2984u, 2988u, 3308u, 3380u,
 };
 
 static const uint32_t kSizes_on_back_invoke[] = {
@@ -123,7 +132,7 @@ static const uint32_t kSizes_on_back_cancelled[] = {
 };
 
 static const uint32_t kSizes_handle_back_gesture[] = {
-    8364u, 8448u, 8484u, 8776u,
+    8364u, 8448u, 8484u, 8704u, 8740u, 8776u, 9212u,
 };
 
 static const uint32_t kSizes_on_swipe_stop_direct[] = {
@@ -131,7 +140,7 @@ static const uint32_t kSizes_on_swipe_stop_direct[] = {
 };
 
 static const uint32_t kSizes_init_gesture_type[] = {
-    1012u, 1076u,
+    1012u, 1076u, 1080u,
 };
 
 static const uint32_t kSizes_is_in_bottom_gesture_region[] = {
@@ -155,7 +164,7 @@ static const uint32_t kSizes_nav_hot_zone[] = {
 };
 
 static const uint32_t kSizes_rotate_size[] = {
-    1276u,
+    1276u, 1360u,
 };
 
 static const uint32_t kSizes_judge_probe[] = {
@@ -167,20 +176,20 @@ static const uint32_t kSizes_pilfer_probe[] = {
 };
 
 static const HsbAnchorDescriptor kAnchorDescriptors[] = {
-    {"try_delegate_back_to_sidebar", kTemplates_try_delegate_back_to_sidebar, 6u, kSizes_try_delegate_back_to_sidebar, 2u},
-    {"on_swipe_start", kTemplates_on_swipe_start, 1u, kSizes_on_swipe_start, 2u},
-    {"on_swipe_process", kTemplates_on_swipe_process, 2u, kSizes_on_swipe_process, 2u},
+    {"try_delegate_back_to_sidebar", kTemplates_try_delegate_back_to_sidebar, 10u, kSizes_try_delegate_back_to_sidebar, 3u},
+    {"on_swipe_start", kTemplates_on_swipe_start, 2u, kSizes_on_swipe_start, 3u},
+    {"on_swipe_process", kTemplates_on_swipe_process, 2u, kSizes_on_swipe_process, 4u},
     {"on_back_invoke", kTemplates_on_back_invoke, 2u, kSizes_on_back_invoke, 2u},
-    {"on_back_cancelled", kTemplates_on_back_cancelled, 1u, kSizes_on_back_cancelled, 1u},
-    {"handle_back_gesture", kTemplates_handle_back_gesture, 2u, kSizes_handle_back_gesture, 4u},
+    {"on_back_cancelled", kTemplates_on_back_cancelled, 2u, kSizes_on_back_cancelled, 1u},
+    {"handle_back_gesture", kTemplates_handle_back_gesture, 2u, kSizes_handle_back_gesture, 7u},
     {"on_swipe_stop_direct", kTemplates_on_swipe_stop_direct, 1u, kSizes_on_swipe_stop_direct, 1u},
-    {"init_gesture_type", kTemplates_init_gesture_type, 1u, kSizes_init_gesture_type, 2u},
-    {"is_in_bottom_gesture_region", kTemplates_is_in_bottom_gesture_region, 1u, kSizes_is_in_bottom_gesture_region, 1u},
+    {"init_gesture_type", kTemplates_init_gesture_type, 1u, kSizes_init_gesture_type, 3u},
+    {"is_in_bottom_gesture_region", kTemplates_is_in_bottom_gesture_region, 2u, kSizes_is_in_bottom_gesture_region, 1u},
     {"match_region_check", kTemplates_match_region_check, 2u, kSizes_match_region_check, 2u},
-    {"pilfer_pointers", kTemplates_pilfer_pointers, 2u, kSizes_pilfer_pointers, 2u},
+    {"pilfer_pointers", kTemplates_pilfer_pointers, 3u, kSizes_pilfer_pointers, 2u},
     {"cancel_home_gesture_to_engine", kTemplates_cancel_home_gesture_to_engine, 2u, kSizes_cancel_home_gesture_to_engine, 1u},
     {"nav_hot_zone", kTemplates_nav_hot_zone, 1u, kSizes_nav_hot_zone, 1u},
-    {"rotate_size", kTemplates_rotate_size, 1u, kSizes_rotate_size, 1u},
+    {"rotate_size", kTemplates_rotate_size, 2u, kSizes_rotate_size, 2u},
     {"judge_probe", kTemplates_judge_probe, 1u, kSizes_judge_probe, 1u},
     {"pilfer_probe", kTemplates_pilfer_probe, 3u, kSizes_pilfer_probe, 3u},
 };
